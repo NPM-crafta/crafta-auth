@@ -7,6 +7,8 @@ const mongoose = require("mongoose");
 const jwt = require('jsonwebtoken');
 
 const GoogleStrategy = require('passport-google-oauth20').Strategy;
+const FacebookStrategy = require('passport-facebook').Strategy;
+const GitHubStrategy = require('passport-github2').Strategy;
 const AuthService = require('./services/auth.service');
 const RoleService = require('./services/role.service');
 const AuditService = require('./services/audit.service');
@@ -667,6 +669,17 @@ function auth(config = {}) {
 
     // GOOGLE OAUTH
     if (finalConfig.social && finalConfig.social.google) {
+      passport.use(new GoogleStrategy(finalConfig.social.google,
+        async (accessToken, refreshToken, profile, done) => {
+          try {
+            const user = await authService.handleSocialLogin('google', profile);
+            done(null, user);
+          } catch (err) {
+            done(err);
+          }
+        }
+      ));
+
       app.get('/auth/google', passport.authenticate('google', { scope: ['profile', 'email'] }));
 
       app.get('/auth/google/callback',
@@ -685,6 +698,78 @@ function auth(config = {}) {
             res.json({ success: true, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, user: req.user });
           } catch (err) {
             logger.logError(`Google OAuth failed: ${err.message}`);
+            next(err);
+          }
+        });
+    }
+
+    // FACEBOOK OAUTH
+    if (finalConfig.social && finalConfig.social.facebook) {
+      passport.use(new FacebookStrategy(finalConfig.social.facebook,
+        async (accessToken, refreshToken, profile, done) => {
+          try {
+            const user = await authService.handleSocialLogin('facebook', profile);
+            done(null, user);
+          } catch (err) {
+            done(err);
+          }
+        }
+      ));
+
+      app.get('/auth/facebook', passport.authenticate('facebook', { scope: ['email'] }));
+
+      app.get('/auth/facebook/callback',
+        passport.authenticate('facebook', { session: false }),
+        async (req, res, next) => {
+          try {
+            const tokens = await authService.generateTokens(req.user);
+            await safeAudit({
+              userId: req.user._id,
+              action: 'social_login',
+              status: 'success',
+              details: { provider: 'facebook' }
+            });
+            await safeWebhook('user.login', { userId: req.user._id, method: 'social', provider: 'facebook' });
+            logger.logSuccess('Facebook OAuth success');
+            res.json({ success: true, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, user: req.user });
+          } catch (err) {
+            logger.logError(`Facebook OAuth failed: ${err.message}`);
+            next(err);
+          }
+        });
+    }
+
+    // GITHUB OAUTH
+    if (finalConfig.social && finalConfig.social.github) {
+      passport.use(new GitHubStrategy(finalConfig.social.github,
+        async (accessToken, refreshToken, profile, done) => {
+          try {
+            const user = await authService.handleSocialLogin('github', profile);
+            done(null, user);
+          } catch (err) {
+            done(err);
+          }
+        }
+      ));
+
+      app.get('/auth/github', passport.authenticate('github', { scope: ['user:email'] }));
+
+      app.get('/auth/github/callback',
+        passport.authenticate('github', { session: false }),
+        async (req, res, next) => {
+          try {
+            const tokens = await authService.generateTokens(req.user);
+            await safeAudit({
+              userId: req.user._id,
+              action: 'social_login',
+              status: 'success',
+              details: { provider: 'github' }
+            });
+            await safeWebhook('user.login', { userId: req.user._id, method: 'social', provider: 'github' });
+            logger.logSuccess('GitHub OAuth success');
+            res.json({ success: true, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, user: req.user });
+          } catch (err) {
+            logger.logError(`GitHub OAuth failed: ${err.message}`);
             next(err);
           }
         });

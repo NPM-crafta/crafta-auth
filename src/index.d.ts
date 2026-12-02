@@ -39,10 +39,24 @@ export interface SocialGoogleConfig {
   callbackURL: string;
 }
 
+export interface SocialFacebookConfig {
+  clientID: string;
+  clientSecret: string;
+  callbackURL: string;
+  profileFields?: string[];
+}
+
+export interface SocialGitHubConfig {
+  clientID: string;
+  clientSecret: string;
+  callbackURL: string;
+  scope?: string[];
+}
+
 export interface SocialConfig {
   google?: SocialGoogleConfig | null;
-  facebook?: any;
-  github?: any;
+  facebook?: SocialFacebookConfig | null;
+  github?: SocialGitHubConfig | null;
 }
 
 export interface EnvConfig {
