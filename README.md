@@ -24,6 +24,10 @@ Production-ready authentication library for Crafta apps, featuring plug-and-play
 15. **Social Account Linking**: Link Google/GitHub/Facebook to existing password accounts.
 16. **Device Trust**: Trusted devices can skip 2FA requirements.
 17. **Password Strength Meter**: Real-time password strength feedback API.
+18. **Email OTP Login**: Passwordless sign-in via 6-digit one-time email codes.
+19. **Admin User Management**: List, ban/unban, role change, and delete users from an admin API.
+20. **Social OAuth**: Fully wired Google, Facebook, and GitHub login flows.
+21. **Passkeys (WebAuthn)**: Passwordless FIDO2 login — Face ID, Touch ID, Windows Hello, security keys. Multiple passkeys per user, full server-side signature verification, zero added dependencies.
 
 ## Install
 ```bash
@@ -81,7 +85,15 @@ auth({
     auditLogs: true,
     webhooks: false,
     rateLimit: true,
-    csrf: false
+    csrf: false,
+    emailOtp: false,
+    adminPanel: false,
+    passkeys: false
+  },
+  passkeys: {
+    relyingPartyName: 'My App',
+    relyingPartyId: 'myapp.com',
+    ttlMs: 600000
   }
 })(app);
 ```

@@ -80,6 +80,19 @@ const userSchema = new mongoose.Schema({
   emailOtpHash: { type: String, select: false },
   emailOtpExpires: { type: Date, select: false },
   emailOtpAttempts: { type: Number, default: 0, select: false },
+  // Passkeys (WebAuthn / FIDO2 passwordless credentials)
+  passkeyNonce: { type: String, select: false },
+  passkeyNonceExpires: { type: Date, select: false },
+  passkeys: {
+    type: [{
+      id: String,
+      name: String,
+      cose: mongoose.Schema.Types.Mixed,
+      signCount: { type: Number, default: 0 },
+      createdAt: { type: Date, default: Date.now }
+    }],
+    default: []
+  },
   // Admin ban management
   isBanned: { type: Boolean, default: false },
   bannedAt: { type: Date },
@@ -179,7 +192,7 @@ userSchema.methods.pruneExpiredRefreshTokens = async function () {
 
 // Safe update: apply only allowed fields and save
 userSchema.methods.safeUpdate = async function (updates = {}) {
-  const forbidden = ['password', 'role', 'refreshTokens', 'isVerified', 'verificationToken', '_id', 'twoFactorSecret'];
+  const forbidden = ['password', 'role', 'refreshTokens', 'isVerified', 'verificationToken', '_id', 'twoFactorSecret', 'passkeys', 'passkeyNonce', 'passkeyNonceExpires'];
   forbidden.forEach(f => delete updates[f]);
   Object.assign(this, updates);
   await this.save();

@@ -16,6 +16,7 @@ const SessionService = require('./services/session.service');
 const WebhookService = require('./services/webhook.service');
 const PasswordlessService = require('./services/passwordless.service');
 const OTPService = require('./services/otp.service');
+const PasskeyService = require('./services/passkey.service');
 const MFAService = require('./utils/mfa');
 const PasswordPolicy = require('./utils/password-policy');
 const createAuthMiddleware = require('./middlewares/auth.middleware');
@@ -72,7 +73,8 @@ const defaultConfig = {
     passwordless: false,
     webhooks: false,
     emailOtp: false,
-    adminPanel: false
+    adminPanel: false,
+    passkeys: false
   },
   env: {
     JWT_SECRET: process.env.JWT_SECRET || 'crafta-auth-dev-secret'
@@ -191,6 +193,9 @@ function auth(config = {}) {
   const sessionService = new SessionService(finalConfig);
   const webhookService = new WebhookService(finalConfig);
   const otpService = new OTPService(finalConfig);
+  const passkeyService = finalConfig.features.passkeys
+    ? new PasskeyService(finalConfig)
+    : null;
 
   // Pass shared services into AuthService config so it can log/audit correctly
   const authService = new AuthService({
@@ -199,7 +204,8 @@ function auth(config = {}) {
     mfaService,
     sessionService,
     webhookService,
-    otpService
+    otpService,
+    passkeyService
   });
   const roleService = new RoleService();
   const passwordPolicy = new PasswordPolicy(finalConfig.passwordPolicy);
@@ -293,6 +299,7 @@ function auth(config = {}) {
     app.webhookService = webhookService;
     app.passwordlessService = passwordlessService;
     app.otpService = otpService;
+    app.passkeyService = passkeyService;
     app.passwordPolicy = passwordPolicy;
     app.authLogger = logger;
 
@@ -541,6 +548,113 @@ function auth(config = {}) {
             res.json({ success: true, ...result });
           } catch (err) {
             logger.logError(`OTP verify failed: ${err.message}`);
+            next(err);
+          }
+        }
+      );
+    }
+
+    // PASSKEYS (WEBAUTHN / FIDO2 PASSWORDLESS)
+    if (finalConfig.features.passkeys === true) {
+      // Begin registration (returns WebAuthn options for the browser)
+      app.post(
+        '/auth/passkeys/register/begin',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            const result = await authService.beginPasskeyRegistration(req.user._id, req.body.name);
+            res.json({ success: true, ...result });
+          } catch (err) {
+            logger.logError(`Passkey registration begin failed: ${err.message}`);
+            next(err);
+          }
+        }
+      );
+
+      // Complete registration (store the credential)
+      app.post(
+        '/auth/passkeys/register/complete',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            const result = await authService.completePasskeyRegistration(req.user._id, req.body.response, req.body.name);
+            await safeWebhook('user.passkey_registered', { userId: req.user._id });
+            logger.logSuccess('Passkey registered');
+            res.json({ success: true, ...result });
+          } catch (err) {
+            logger.logError(`Passkey registration failed: ${err.message}`);
+            next(err);
+          }
+        }
+      );
+
+      // Begin login (passwordless: identify by email, returns WebAuthn options)
+      app.post(
+        '/auth/passkeys/login/begin',
+        limiterFor('login'),
+        validators.emailOtpRequestValidator,
+        validators.handleValidation,
+        async (req, res, next) => {
+          try {
+            const result = await authService.beginPasskeyLogin(req.body.email, { ip: req.ip });
+            res.json({ success: true, ...result });
+          } catch (err) {
+            logger.logError(`Passkey login begin failed: ${err.message}`);
+            next(err);
+          }
+        }
+      );
+
+      // Verify login -> issue tokens
+      app.post(
+        '/auth/passkeys/login/verify',
+        limiterFor('login'),
+        async (req, res, next) => {
+          try {
+            const deviceInfo = { userAgent: req.headers['user-agent'], ip: req.ip };
+            const result = await authService.verifyPasskeyLogin(req.body.email, req.body.response, deviceInfo);
+            await safeAudit({
+              userId: result.user?._id,
+              action: 'login',
+              ipAddress: req.ip,
+              userAgent: req.headers['user-agent'],
+              status: 'success',
+              details: { method: 'passkey' }
+            });
+            await safeWebhook('user.login', { userId: result.user?._id, method: 'passkey' });
+            logger.logSuccess('Passkey login successful');
+            res.json({ success: true, ...result });
+          } catch (err) {
+            logger.logError(`Passkey login failed: ${err.message}`);
+            next(err);
+          }
+        }
+      );
+
+      // List registered passkeys for the user
+      app.get(
+        '/auth/passkeys',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            res.json({ success: true, passkeys: (req.user.passkeys || []).map(p => ({ id: p.id, name: p.name, signCount: p.signCount, createdAt: p.createdAt })) });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // Remove a passkey credential
+      app.delete(
+        '/auth/passkeys/:credentialId',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            const result = await authService.removePasskey(req.user._id, req.params.credentialId);
+            await safeWebhook('user.passkey_removed', { userId: req.user._id, credentialId: req.params.credentialId });
+            res.json({ success: true, ...result });
+          } catch (err) {
+            logger.logError(`Passkey removal failed: ${err.message}`);
             next(err);
           }
         }

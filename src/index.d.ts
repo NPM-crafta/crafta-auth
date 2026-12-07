@@ -111,12 +111,35 @@ export interface AuthFeaturesConfig {
   passwordStrengthMeter?: boolean;
   emailOtp?: boolean;
   adminPanel?: boolean;
+  passkeys?: boolean;
 }
 
 export interface OtpConfig {
   ttlMs?: number;
   digits?: number;
   maxAttempts?: number;
+}
+
+export interface PasskeyCredential {
+  id: string;
+  name?: string;
+  cose?: {
+    kty: number;
+    crv?: number;
+    x?: string;
+    y?: string;
+    n?: string;
+    e?: string;
+  };
+  signCount?: number;
+  createdAt?: Date;
+}
+
+export interface PasskeyConfig {
+  relyingPartyName?: string;
+  relyingPartyId?: string;
+  ttlMs?: number;
+  requireUserVerification?: boolean;
 }
 
 export interface CraftaAuthRoutes {
@@ -176,6 +199,7 @@ export interface AuthConfig {
   session?: SessionConfig;
   lockout?: LockoutConfig;
   otp?: OtpConfig;
+  passkeys?: PasskeyConfig;
 }
 
 export interface AdminUser {
@@ -254,6 +278,11 @@ export interface AuthService {
   unbanUser(userId: string): Promise<any>;
   setUserRole(userId: string, role: string): Promise<any>;
   deleteUser(userId: string): Promise<any>;
+  beginPasskeyRegistration(userId: string, displayName?: string): Promise<any>;
+  completePasskeyRegistration(userId: string, response: any, displayName?: string): Promise<any>;
+  beginPasskeyLogin(email: string, deviceInfo?: any): Promise<any>;
+  verifyPasskeyLogin(email: string, response: any, deviceInfo?: any): Promise<any>;
+  removePasskey(userId: string, credentialId: string): Promise<any>;
 }
 
 export interface RoleService {

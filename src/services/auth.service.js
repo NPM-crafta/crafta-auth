@@ -629,6 +629,83 @@ class AuthService {
 
     return { deleted: true };
   }
+
+  /* ---------------------------------------------
+        PASSKEYS (WEBAUTHN / FIDO2)
+  --------------------------------------------- */
+  async beginPasskeyRegistration(userId, displayName) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+
+    const { options, challenge } = await this.config.passkeyService.beginRegistration(user, displayName);
+    return { options, challenge };
+  }
+
+  async completePasskeyRegistration(userId, response, displayName) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+
+    const credential = await this.config.passkeyService.completeRegistration(user, response, displayName);
+    await this.logAudit({
+      userId,
+      action: 'passkey_registered',
+      status: 'success',
+      details: { name: credential.name }
+    });
+
+    return { registered: true, credential };
+  }
+
+  async beginPasskeyLogin(email, deviceInfo = {}) {
+    const user = await User.findOne({ email });
+    if (!user) throw ApiError.badRequest('No passkeys registered');
+    if (user.isBanned) throw ApiError.forbidden('Account is banned');
+    if (!(user.passkeys || []).length) {
+      throw ApiError.badRequest('No passkeys registered for this user');
+    }
+
+    const { options, challenge } = await this.config.passkeyService.beginAuthentication(user);
+    return { options, challenge };
+  }
+
+  async verifyPasskeyLogin(email, response, deviceInfo = {}) {
+    const user = await User.findOne({ email });
+    if (!user) throw ApiError.badRequest('No passkeys registered');
+    if (user.isBanned) throw ApiError.forbidden('Account is banned');
+
+    await this.config.passkeyService.completeAuthentication(user, response);
+
+    await this.regenerateSessionIdOnLogin(user);
+    const session = await this.config.sessionService.createSession(user, deviceInfo);
+    if (session) {
+      await this.config.sessionService.touchSession(user, session.sessionId);
+    }
+
+    const tokens = await this.generateTokens(user);
+    await this.logAudit({
+      userId: user._id,
+      action: 'login',
+      status: 'success',
+      details: { method: 'passkey' }
+    });
+
+    return { ...tokens, user, method: 'passkey' };
+  }
+
+  async removePasskey(userId, credentialId) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+
+    const remaining = await this.config.passkeyService.removePasskey(user, credentialId);
+    await this.logAudit({
+      userId,
+      action: 'passkey_removed',
+      status: 'success',
+      details: { credentialId }
+    });
+
+    return { remaining };
+  }
 }
 
 module.exports = AuthService;

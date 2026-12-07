@@ -47,6 +47,7 @@ function inferFeatureFlags(authConfig = {}) {
     passwordless: authConfig.features?.passwordless === true,
     emailOtp: authConfig.features?.emailOtp === true,
     adminPanel: authConfig.features?.adminPanel === true,
+    passkeys: authConfig.features?.passkeys === true,
     webhooks: !!authConfig.webhooks?.url,
     auditLogs: authConfig.features?.auditLogs !== false
   };
