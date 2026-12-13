@@ -28,6 +28,8 @@ Production-ready authentication library for Crafta apps, featuring plug-and-play
 19. **Admin User Management**: List, ban/unban, role change, and delete users from an admin API.
 20. **Social OAuth**: Fully wired Google, Facebook, and GitHub login flows.
 21. **Passkeys (WebAuthn)**: Passwordless FIDO2 login — Face ID, Touch ID, Windows Hello, security keys. Multiple passkeys per user, full server-side signature verification, zero added dependencies.
+22. **API Key Management**: Per-user, scoped API keys (`X-Api-Key`). Keys are hashed at rest (SHA-256), shown once at creation, and can be listed, revoked, and mass-revoked on account ban.
+23. **OAuth Device Authorization (RFC 8628)**: Headless login for CLIs, TVs, and kiosks — type a short user code on any device, poll with the device code, get tokens when approved.
 
 ## Install
 ```bash
@@ -88,14 +90,32 @@ auth({
     csrf: false,
     emailOtp: false,
     adminPanel: false,
-    passkeys: false
+    passkeys: false,
+    apiKeys: false,
+    deviceAuth: false
   },
   passkeys: {
     relyingPartyName: 'My App',
     relyingPartyId: 'myapp.com',
     ttlMs: 600000
+  },
+  apiKeys: {
+    maxPerUser: 10,
+    defaultTtlDays: 90
+  },
+  deviceAuth: {
+    expiresIn: 600,
+    interval: 5
   }
 })(app);
+```
+
+## API Key Usage
+With `features.apiKeys: true`, protect any route with the built-in middleware:
+```javascript
+app.use('/api/data', app.apiKeyService.apiKeyAuth('read'), (req, res) => {
+  // req.user and req.apiKey are attached
+});
 ```
 
 ## Email Setup

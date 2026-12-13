@@ -17,6 +17,8 @@ const WebhookService = require('./services/webhook.service');
 const PasswordlessService = require('./services/passwordless.service');
 const OTPService = require('./services/otp.service');
 const PasskeyService = require('./services/passkey.service');
+const ApiKeyService = require('./services/api-key.service');
+const DeviceAuthService = require('./services/device-auth.service');
 const MFAService = require('./utils/mfa');
 const PasswordPolicy = require('./utils/password-policy');
 const createAuthMiddleware = require('./middlewares/auth.middleware');
@@ -74,7 +76,9 @@ const defaultConfig = {
     webhooks: false,
     emailOtp: false,
     adminPanel: false,
-    passkeys: false
+    passkeys: false,
+    apiKeys: false,
+    deviceAuth: false
   },
   env: {
     JWT_SECRET: process.env.JWT_SECRET || 'crafta-auth-dev-secret'
@@ -196,6 +200,12 @@ function auth(config = {}) {
   const passkeyService = finalConfig.features.passkeys
     ? new PasskeyService(finalConfig)
     : null;
+  const apiKeyService = finalConfig.features.apiKeys
+    ? new ApiKeyService(finalConfig)
+    : null;
+  const deviceAuthService = finalConfig.features.deviceAuth
+    ? new DeviceAuthService(finalConfig)
+    : null;
 
   // Pass shared services into AuthService config so it can log/audit correctly
   const authService = new AuthService({
@@ -205,7 +215,9 @@ function auth(config = {}) {
     sessionService,
     webhookService,
     otpService,
-    passkeyService
+    passkeyService,
+    apiKeyService,
+    deviceAuthService
   });
   const roleService = new RoleService();
   const passwordPolicy = new PasswordPolicy(finalConfig.passwordPolicy);
@@ -300,6 +312,8 @@ function auth(config = {}) {
     app.passwordlessService = passwordlessService;
     app.otpService = otpService;
     app.passkeyService = passkeyService;
+    app.apiKeyService = apiKeyService;
+    app.deviceAuthService = deviceAuthService;
     app.passwordPolicy = passwordPolicy;
     app.authLogger = logger;
 
@@ -655,6 +669,157 @@ function auth(config = {}) {
             res.json({ success: true, ...result });
           } catch (err) {
             logger.logError(`Passkey removal failed: ${err.message}`);
+            next(err);
+          }
+        }
+      );
+    }
+
+    // API KEY MANAGEMENT (v2.6.0)
+    if (finalConfig.features.apiKeys === true) {
+      // Create a new API key (raw key returned exactly once)
+      app.post(
+        '/auth/api-keys',
+        verifyToken,
+        limiterFor('register'),
+        async (req, res, next) => {
+          try {
+            const result = await authService.createApiKey(req.user._id, {
+              name: req.body.name,
+              scopes: req.body.scopes,
+              expiresAt: req.body.expiresAt
+            });
+            await safeWebhook('user.api_key_created', { userId: req.user._id, name: result.name, prefix: result.prefix });
+            logger.logSuccess('API key created');
+            res.json({ success: true, ...result });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // List the user's API keys
+      app.get(
+        '/auth/api-keys',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            const keys = await authService.listApiKeys(req.user._id);
+            res.json({ success: true, apiKeys: keys });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // Revoke an API key
+      app.delete(
+        '/auth/api-keys/:keyId',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            const result = await authService.revokeApiKey(req.user._id, req.params.keyId, req.body.reason);
+            await safeWebhook('user.api_key_revoked', { userId: req.user._id, keyId: req.params.keyId });
+            res.json({ success: true, ...result });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // Expose the X-Api-Key authentication middleware for userland routes:
+      //   app.use('/api/data', app.apiKeyService.apiKeyAuth('read'), handler)
+      // (middleware factory lives on app.apiKeyService.apiKeyAuth())
+    }
+
+    // OAUTH DEVICE GRANT / RFC 8628 (v2.6.0)
+    if (finalConfig.features.deviceAuth === true) {
+      // Device requests a code pair (headless client: CLI, TV, kiosk)
+      app.post(
+        '/auth/device/authorize',
+        limiterFor('login'),
+        async (req, res, next) => {
+          try {
+            const grant = await authService.deviceAuthorize({
+              deviceId: req.body.deviceId,
+              clientIp: req.ip
+            });
+            res.json({ success: true, ...grant });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // Logged-in user approves the user code (from the verification page)
+      app.post(
+        '/auth/device/approve',
+        verifyToken,
+        limiterFor('login'),
+        async (req, res, next) => {
+          try {
+            const result = await authService.deviceApprove(
+              req.user._id,
+              req.body.userCode,
+              req.body.deviceId
+            );
+            await safeWebhook('user.device_code_approved', { userId: req.user._id, userCode: result.userCode });
+            logger.logSuccess('Device code approved');
+            res.json({ success: true, ...result });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // Device polls with its device code -> tokens once approved (RFC 8628 §3.4)
+      app.post(
+        '/auth/device/token',
+        limiterFor('refresh'),
+        async (req, res, next) => {
+          try {
+            const result = await authService.deviceToken(req.body.device_code, {
+              ip: req.ip,
+              deviceId: req.body.deviceId
+            });
+
+            if (result.status === 'pending' || result.status === 'slow_down') {
+              // RFC 8628 polling responses: 400 + error code, not a success
+              return res.status(400).json({
+                error: result.status === 'slow_down' ? 'slow_down' : 'authorization_pending',
+                interval: result.interval
+              });
+            }
+
+            await safeWebhook('user.device_grant_authorized', { userId: result.user._id });
+            return res.json({
+              success: true,
+              access_token: result.accessToken,
+              refresh_token: result.refreshToken,
+              token_type: 'Bearer',
+              user: { id: result.user._id, email: result.user.email, role: result.user.role }
+            });
+          } catch (err) {
+            // RFC 8628 errors: 400 with error field (unknown/expired/used code)
+            const status = err.code && String(err.code).startsWith('AUTH_DEVICE') ? 400 : (err.status || 500);
+            return res.status(status).json({
+              error: err.details && err.details.error ? err.details.error : 'invalid_request',
+              message: err.message
+            });
+          }
+        }
+      );
+
+      // Prune expired/used grant records (admin-protected maintenance endpoint)
+      app.post(
+        '/auth/device/prune',
+        verifyToken,
+        checkRole(['admin']),
+        async (req, res, next) => {
+          try {
+            const pruned = await deviceAuthService.pruneExpired();
+            res.json({ success: true, pruned });
+          } catch (err) {
             next(err);
           }
         }

@@ -567,6 +567,10 @@ class AuthService {
     if (user.role === 'admin') throw ApiError.forbidden('Cannot ban an admin');
 
     await user.ban(reason);
+    // Revoke every active API key so a banned account can't call the API
+    if (this.config.apiKeyService) {
+      await this.config.apiKeyService.revokeAllForUser(user._id);
+    }
     await this.logAudit({
       userId: user._id,
       action: 'user_banned',
@@ -705,6 +709,123 @@ class AuthService {
     });
 
     return { remaining };
+  }
+
+  /* ---------------------------------------------
+        API KEY MANAGEMENT (v2.6.0)
+  --------------------------------------------- */
+  async createApiKey(userId, { name, scopes, expiresAt } = {}) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+    if (user.isBanned) throw ApiError.forbidden('Account is banned');
+
+    const { apiKey, rawKey } = await this.config.apiKeyService.create(user._id, {
+      name, scopes, expiresAt
+    });
+    await this.logAudit({
+      userId,
+      action: 'api_key_created',
+      status: 'success',
+      details: { name: apiKey.name, prefix: apiKey.prefix, scopes: apiKey.scopes }
+    });
+
+    return { ...apiKey, rawKey };
+  }
+
+  async listApiKeys(userId) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+    return this.config.apiKeyService.list(userId);
+  }
+
+  async revokeApiKey(userId, keyId, reason) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+
+    const revoked = await this.config.apiKeyService.revoke(userId, keyId, reason);
+    if (!revoked) throw ApiError.notFound('API key not found');
+    await this.logAudit({
+      userId,
+      action: 'api_key_revoked',
+      status: 'success',
+      details: { keyId, reason: revoked.revokedAt ? (reason || 'user') : undefined }
+    });
+
+    return { revoked: true, key: revoked };
+  }
+
+  /* ---------------------------------------------
+        OAUTH DEVICE GRANT (RFC 8628) — v2.6.0
+  --------------------------------------------- */
+
+  /**
+   * Device requests a code. Returns the device_code (secret) plus the
+   * user_code the human types at the verification URI.
+   */
+  async deviceAuthorize({ deviceId, clientIp } = {}) {
+    const grant = await this.config.deviceAuthService.createGrant({
+      deviceId, clientIp
+    });
+    await this.logAudit({
+      action: 'device_code_issued',
+      status: 'success',
+      details: { deviceId: deviceId || null, userCode: grant.user_code }
+    });
+    return grant;
+  }
+
+  /**
+   * Logged-in user approves a user_code (typed at /auth/device/verify).
+   * The device then polls /auth/device/token with its device_code.
+   */
+  async deviceApprove(userId, userCode, deviceId) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+    if (user.isBanned) throw ApiError.forbidden('Account is banned');
+
+    const approval = await this.config.deviceAuthService.approve(userCode, user, deviceId);
+    await this.logAudit({
+      userId,
+      action: 'device_code_approved',
+      status: 'success',
+      details: { userCode: approval.userCode, deviceId: deviceId || null }
+    });
+    return { approved: true, userCode: approval.userCode };
+  }
+
+  /**
+   * Device polls with its device_code. Either:
+   *   { status: 'pending' | 'slow_down' }
+   *   { status: 'authorized', user, tokens }  — tokens issued exactly once
+   */
+  async deviceToken(deviceCode, deviceInfo = {}) {
+    const result = await this.config.deviceAuthService.poll(deviceCode);
+
+    if (result.status === 'pending' || result.status === 'slow_down') {
+      return { status: result.status, interval: result.interval };
+    }
+
+    // authorized — mint tokens once, then mark verified (single-use)
+    const user = await User.findById(result.user);
+    if (!user || user.isBanned) {
+      await this.config.deviceAuthService.markVerified(deviceCode);
+      throw ApiError.unauthorized('Device code owner is not available');
+    }
+
+    await this.regenerateSessionIdOnLogin(user);
+    const session = await this.config.sessionService.createSession(user, deviceInfo);
+    if (session) await this.config.sessionService.touchSession(user, session.sessionId);
+
+    const tokens = await this.generateTokens(user);
+    await this.config.deviceAuthService.markVerified(deviceCode);
+    await this.logAudit({
+      userId: user._id,
+      action: 'login',
+      status: 'success',
+      details: { method: 'device_grant', deviceId: deviceInfo.deviceId || null }
+    });
+
+    return { status: 'authorized', user, ...tokens };
   }
 }
 

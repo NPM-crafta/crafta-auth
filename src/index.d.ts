@@ -112,6 +112,8 @@ export interface AuthFeaturesConfig {
   emailOtp?: boolean;
   adminPanel?: boolean;
   passkeys?: boolean;
+  apiKeys?: boolean;
+  deviceAuth?: boolean;
 }
 
 export interface OtpConfig {
@@ -140,6 +142,68 @@ export interface PasskeyConfig {
   relyingPartyId?: string;
   ttlMs?: number;
   requireUserVerification?: boolean;
+}
+
+export interface ApiKeyConfig {
+  /** Max active (non-revoked) keys per user. Default: 10 */
+  maxPerUser?: number;
+  /** Default key lifetime in days when expiresAt is not given. Default: null (no expiry) */
+  defaultTtlDays?: number | null;
+}
+
+export interface ApiKeyInfo {
+  id: string;
+  name: string;
+  scopes: string[];
+  prefix: string;
+  createdAt: Date;
+  lastUsedAt: Date | null;
+  lastUsedIp: string | null;
+  expiresAt: Date | null;
+  revokedAt: Date | null;
+  active: boolean;
+}
+
+export interface CreateApiKeyResult {
+  apiKey: ApiKeyInfo;
+  /** Raw key — returned only once, at creation. Store it; it is not retrievable. */
+  rawKey: string;
+}
+
+export interface DeviceAuthConfig {
+  /** Seconds until a device grant expires. Default: 600 (RFC 8628 floor) */
+  expiresIn?: number;
+  /** Suggested polling interval in seconds. Default: 5 */
+  interval?: number;
+  /** Consecutive no-progress polls before a slow_down is signalled. Default: 3 */
+  slowDownAfter?: number;
+}
+
+export interface DeviceAuthorizationResponse {
+  device_code: string;
+  user_code: string;
+  verification_uri: string;
+  verification_uri_complete: string;
+  interval: number;
+  expires_in: number;
+}
+
+export type DevicePollStatus = 'pending' | 'slow_down' | 'authorized';
+
+export interface DevicePollResult {
+  status: DevicePollStatus;
+  interval?: number;
+}
+
+export interface DeviceTokenResult {
+  access_token: string;
+  refresh_token: string;
+  token_type: 'Bearer';
+  user: {
+    id: string;
+    email: string;
+    role: string;
+  };
 }
 
 export interface CraftaAuthRoutes {
@@ -200,6 +264,8 @@ export interface AuthConfig {
   lockout?: LockoutConfig;
   otp?: OtpConfig;
   passkeys?: PasskeyConfig;
+  apiKeys?: ApiKeyConfig;
+  deviceAuth?: DeviceAuthConfig;
 }
 
 export interface AdminUser {
@@ -283,6 +349,12 @@ export interface AuthService {
   beginPasskeyLogin(email: string, deviceInfo?: any): Promise<any>;
   verifyPasskeyLogin(email: string, response: any, deviceInfo?: any): Promise<any>;
   removePasskey(userId: string, credentialId: string): Promise<any>;
+  createApiKey(userId: string, opts?: { name?: string; scopes?: string[]; expiresAt?: Date | string }): Promise<CreateApiKeyResult>;
+  listApiKeys(userId: string): Promise<ApiKeyInfo[]>;
+  revokeApiKey(userId: string, keyId: string, reason?: string): Promise<ApiKeyInfo | null>;
+  deviceAuthorize(opts?: { deviceId?: string; clientIp?: string }): Promise<DeviceAuthorizationResponse>;
+  deviceApprove(userId: string, userCode: string, deviceId?: string): Promise<any>;
+  deviceToken(deviceCode: string, deviceInfo?: any): Promise<DevicePollResult | DeviceTokenResult>;
 }
 
 export interface RoleService {
