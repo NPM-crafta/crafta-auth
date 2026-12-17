@@ -7,12 +7,18 @@ const mongoose = require("mongoose");
 const jwt = require('jsonwebtoken');
 
 const GoogleStrategy = require('passport-google-oauth20').Strategy;
+const FacebookStrategy = require('passport-facebook').Strategy;
+const GitHubStrategy = require('passport-github2').Strategy;
 const AuthService = require('./services/auth.service');
 const RoleService = require('./services/role.service');
 const AuditService = require('./services/audit.service');
 const SessionService = require('./services/session.service');
 const WebhookService = require('./services/webhook.service');
 const PasswordlessService = require('./services/passwordless.service');
+const OTPService = require('./services/otp.service');
+const PasskeyService = require('./services/passkey.service');
+const ApiKeyService = require('./services/api-key.service');
+const DeviceAuthService = require('./services/device-auth.service');
 const MFAService = require('./utils/mfa');
 const PasswordPolicy = require('./utils/password-policy');
 const createAuthMiddleware = require('./middlewares/auth.middleware');
@@ -67,7 +73,13 @@ const defaultConfig = {
     twoFactor: true,
     csrf: false,
     passwordless: false,
-    webhooks: false
+    webhooks: false,
+    emailOtp: false,
+    adminPanel: false,
+    passkeys: false,
+    apiKeys: false,
+    deviceAuth: false,
+    refreshSecurity: false
   },
   env: {
     JWT_SECRET: process.env.JWT_SECRET || 'crafta-auth-dev-secret'
@@ -185,6 +197,16 @@ function auth(config = {}) {
   const mfaService = new MFAService();
   const sessionService = new SessionService(finalConfig);
   const webhookService = new WebhookService(finalConfig);
+  const otpService = new OTPService(finalConfig);
+  const passkeyService = finalConfig.features.passkeys
+    ? new PasskeyService(finalConfig)
+    : null;
+  const apiKeyService = finalConfig.features.apiKeys
+    ? new ApiKeyService(finalConfig)
+    : null;
+  const deviceAuthService = finalConfig.features.deviceAuth
+    ? new DeviceAuthService(finalConfig)
+    : null;
 
   // Pass shared services into AuthService config so it can log/audit correctly
   const authService = new AuthService({
@@ -192,7 +214,11 @@ function auth(config = {}) {
     auditService,
     mfaService,
     sessionService,
-    webhookService
+    webhookService,
+    otpService,
+    passkeyService,
+    apiKeyService,
+    deviceAuthService
   });
   const roleService = new RoleService();
   const passwordPolicy = new PasswordPolicy(finalConfig.passwordPolicy);
@@ -285,6 +311,10 @@ function auth(config = {}) {
     app.sessionService = sessionService;
     app.webhookService = webhookService;
     app.passwordlessService = passwordlessService;
+    app.otpService = otpService;
+    app.passkeyService = passkeyService;
+    app.apiKeyService = apiKeyService;
+    app.deviceAuthService = deviceAuthService;
     app.passwordPolicy = passwordPolicy;
     app.authLogger = logger;
 
@@ -490,6 +520,313 @@ function auth(config = {}) {
       );
     }
 
+    // EMAIL OTP LOGIN (PASSWORDLESS)
+    if (finalConfig.features.emailOtp === true) {
+      // Request OTP code
+      app.post(
+        '/auth/otp/request',
+        limiterFor('login'),
+        validators.emailOtpRequestValidator,
+        validators.handleValidation,
+        async (req, res, next) => {
+          try {
+            const deviceInfo = { userAgent: req.headers['user-agent'], ip: req.ip };
+            await authService.requestEmailOtp(req.body.email, deviceInfo);
+            res.json({ success: true, message: 'OTP code sent if email exists' });
+          } catch (err) {
+            logger.logError(`OTP request failed: ${err.message}`);
+            next(err);
+          }
+        }
+      );
+
+      // Verify OTP -> login
+      app.post(
+        '/auth/otp/verify',
+        limiterFor('login'),
+        validators.emailOtpVerifyValidator,
+        validators.handleValidation,
+        async (req, res, next) => {
+          try {
+            const deviceInfo = { userAgent: req.headers['user-agent'], ip: req.ip };
+            const result = await authService.verifyEmailOtp(req.body.email, req.body.code, deviceInfo);
+            await safeAudit({
+              userId: result.user?._id,
+              action: 'login',
+              ipAddress: req.ip,
+              userAgent: req.headers['user-agent'],
+              status: 'success',
+              details: { method: 'email_otp' }
+            });
+            await safeWebhook('user.login', { userId: result.user?._id, method: 'email_otp' });
+            logger.logSuccess('Email OTP login successful');
+            res.json({ success: true, ...result });
+          } catch (err) {
+            logger.logError(`OTP verify failed: ${err.message}`);
+            next(err);
+          }
+        }
+      );
+    }
+
+    // PASSKEYS (WEBAUTHN / FIDO2 PASSWORDLESS)
+    if (finalConfig.features.passkeys === true) {
+      // Begin registration (returns WebAuthn options for the browser)
+      app.post(
+        '/auth/passkeys/register/begin',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            const result = await authService.beginPasskeyRegistration(req.user._id, req.body.name);
+            res.json({ success: true, ...result });
+          } catch (err) {
+            logger.logError(`Passkey registration begin failed: ${err.message}`);
+            next(err);
+          }
+        }
+      );
+
+      // Complete registration (store the credential)
+      app.post(
+        '/auth/passkeys/register/complete',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            const result = await authService.completePasskeyRegistration(req.user._id, req.body.response, req.body.name);
+            await safeWebhook('user.passkey_registered', { userId: req.user._id });
+            logger.logSuccess('Passkey registered');
+            res.json({ success: true, ...result });
+          } catch (err) {
+            logger.logError(`Passkey registration failed: ${err.message}`);
+            next(err);
+          }
+        }
+      );
+
+      // Begin login (passwordless: identify by email, returns WebAuthn options)
+      app.post(
+        '/auth/passkeys/login/begin',
+        limiterFor('login'),
+        validators.emailOtpRequestValidator,
+        validators.handleValidation,
+        async (req, res, next) => {
+          try {
+            const result = await authService.beginPasskeyLogin(req.body.email, { ip: req.ip });
+            res.json({ success: true, ...result });
+          } catch (err) {
+            logger.logError(`Passkey login begin failed: ${err.message}`);
+            next(err);
+          }
+        }
+      );
+
+      // Verify login -> issue tokens
+      app.post(
+        '/auth/passkeys/login/verify',
+        limiterFor('login'),
+        async (req, res, next) => {
+          try {
+            const deviceInfo = { userAgent: req.headers['user-agent'], ip: req.ip };
+            const result = await authService.verifyPasskeyLogin(req.body.email, req.body.response, deviceInfo);
+            await safeAudit({
+              userId: result.user?._id,
+              action: 'login',
+              ipAddress: req.ip,
+              userAgent: req.headers['user-agent'],
+              status: 'success',
+              details: { method: 'passkey' }
+            });
+            await safeWebhook('user.login', { userId: result.user?._id, method: 'passkey' });
+            logger.logSuccess('Passkey login successful');
+            res.json({ success: true, ...result });
+          } catch (err) {
+            logger.logError(`Passkey login failed: ${err.message}`);
+            next(err);
+          }
+        }
+      );
+
+      // List registered passkeys for the user
+      app.get(
+        '/auth/passkeys',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            res.json({ success: true, passkeys: (req.user.passkeys || []).map(p => ({ id: p.id, name: p.name, signCount: p.signCount, createdAt: p.createdAt })) });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // Remove a passkey credential
+      app.delete(
+        '/auth/passkeys/:credentialId',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            const result = await authService.removePasskey(req.user._id, req.params.credentialId);
+            await safeWebhook('user.passkey_removed', { userId: req.user._id, credentialId: req.params.credentialId });
+            res.json({ success: true, ...result });
+          } catch (err) {
+            logger.logError(`Passkey removal failed: ${err.message}`);
+            next(err);
+          }
+        }
+      );
+    }
+
+    // API KEY MANAGEMENT (v2.6.0)
+    if (finalConfig.features.apiKeys === true) {
+      // Create a new API key (raw key returned exactly once)
+      app.post(
+        '/auth/api-keys',
+        verifyToken,
+        limiterFor('register'),
+        async (req, res, next) => {
+          try {
+            const result = await authService.createApiKey(req.user._id, {
+              name: req.body.name,
+              scopes: req.body.scopes,
+              expiresAt: req.body.expiresAt
+            });
+            await safeWebhook('user.api_key_created', { userId: req.user._id, name: result.name, prefix: result.prefix });
+            logger.logSuccess('API key created');
+            res.json({ success: true, ...result });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // List the user's API keys
+      app.get(
+        '/auth/api-keys',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            const keys = await authService.listApiKeys(req.user._id);
+            res.json({ success: true, apiKeys: keys });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // Revoke an API key
+      app.delete(
+        '/auth/api-keys/:keyId',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            const result = await authService.revokeApiKey(req.user._id, req.params.keyId, req.body.reason);
+            await safeWebhook('user.api_key_revoked', { userId: req.user._id, keyId: req.params.keyId });
+            res.json({ success: true, ...result });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // Expose the X-Api-Key authentication middleware for userland routes:
+      //   app.use('/api/data', app.apiKeyService.apiKeyAuth('read'), handler)
+      // (middleware factory lives on app.apiKeyService.apiKeyAuth())
+    }
+
+    // OAUTH DEVICE GRANT / RFC 8628 (v2.6.0)
+    if (finalConfig.features.deviceAuth === true) {
+      // Device requests a code pair (headless client: CLI, TV, kiosk)
+      app.post(
+        '/auth/device/authorize',
+        limiterFor('login'),
+        async (req, res, next) => {
+          try {
+            const grant = await authService.deviceAuthorize({
+              deviceId: req.body.deviceId,
+              clientIp: req.ip
+            });
+            res.json({ success: true, ...grant });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // Logged-in user approves the user code (from the verification page)
+      app.post(
+        '/auth/device/approve',
+        verifyToken,
+        limiterFor('login'),
+        async (req, res, next) => {
+          try {
+            const result = await authService.deviceApprove(
+              req.user._id,
+              req.body.userCode,
+              req.body.deviceId
+            );
+            await safeWebhook('user.device_code_approved', { userId: req.user._id, userCode: result.userCode });
+            logger.logSuccess('Device code approved');
+            res.json({ success: true, ...result });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // Device polls with its device code -> tokens once approved (RFC 8628 §3.4)
+      app.post(
+        '/auth/device/token',
+        limiterFor('refresh'),
+        async (req, res, next) => {
+          try {
+            const result = await authService.deviceToken(req.body.device_code, {
+              ip: req.ip,
+              deviceId: req.body.deviceId
+            });
+
+            if (result.status === 'pending' || result.status === 'slow_down') {
+              // RFC 8628 polling responses: 400 + error code, not a success
+              return res.status(400).json({
+                error: result.status === 'slow_down' ? 'slow_down' : 'authorization_pending',
+                interval: result.interval
+              });
+            }
+
+            await safeWebhook('user.device_grant_authorized', { userId: result.user._id });
+            return res.json({
+              success: true,
+              access_token: result.accessToken,
+              refresh_token: result.refreshToken,
+              token_type: 'Bearer',
+              user: { id: result.user._id, email: result.user.email, role: result.user.role }
+            });
+          } catch (err) {
+            // RFC 8628 errors: 400 with error field (unknown/expired/used code)
+            const status = err.code && String(err.code).startsWith('AUTH_DEVICE') ? 400 : (err.status || 500);
+            return res.status(status).json({
+              error: err.details && err.details.error ? err.details.error : 'invalid_request',
+              message: err.message
+            });
+          }
+        }
+      );
+
+      // Prune expired/used grant records (admin-protected maintenance endpoint)
+      app.post(
+        '/auth/device/prune',
+        verifyToken,
+        checkRole(['admin']),
+        async (req, res, next) => {
+          try {
+            const pruned = await deviceAuthService.pruneExpired();
+            res.json({ success: true, pruned });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+    }
+
     // FORGOT PASSWORD
     app.post(
       finalConfig.routes.forgotPassword,
@@ -612,6 +949,17 @@ function auth(config = {}) {
 
     // GOOGLE OAUTH
     if (finalConfig.social && finalConfig.social.google) {
+      passport.use(new GoogleStrategy(finalConfig.social.google,
+        async (accessToken, refreshToken, profile, done) => {
+          try {
+            const user = await authService.handleSocialLogin('google', profile);
+            done(null, user);
+          } catch (err) {
+            done(err);
+          }
+        }
+      ));
+
       app.get('/auth/google', passport.authenticate('google', { scope: ['profile', 'email'] }));
 
       app.get('/auth/google/callback',
@@ -630,6 +978,78 @@ function auth(config = {}) {
             res.json({ success: true, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, user: req.user });
           } catch (err) {
             logger.logError(`Google OAuth failed: ${err.message}`);
+            next(err);
+          }
+        });
+    }
+
+    // FACEBOOK OAUTH
+    if (finalConfig.social && finalConfig.social.facebook) {
+      passport.use(new FacebookStrategy(finalConfig.social.facebook,
+        async (accessToken, refreshToken, profile, done) => {
+          try {
+            const user = await authService.handleSocialLogin('facebook', profile);
+            done(null, user);
+          } catch (err) {
+            done(err);
+          }
+        }
+      ));
+
+      app.get('/auth/facebook', passport.authenticate('facebook', { scope: ['email'] }));
+
+      app.get('/auth/facebook/callback',
+        passport.authenticate('facebook', { session: false }),
+        async (req, res, next) => {
+          try {
+            const tokens = await authService.generateTokens(req.user);
+            await safeAudit({
+              userId: req.user._id,
+              action: 'social_login',
+              status: 'success',
+              details: { provider: 'facebook' }
+            });
+            await safeWebhook('user.login', { userId: req.user._id, method: 'social', provider: 'facebook' });
+            logger.logSuccess('Facebook OAuth success');
+            res.json({ success: true, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, user: req.user });
+          } catch (err) {
+            logger.logError(`Facebook OAuth failed: ${err.message}`);
+            next(err);
+          }
+        });
+    }
+
+    // GITHUB OAUTH
+    if (finalConfig.social && finalConfig.social.github) {
+      passport.use(new GitHubStrategy(finalConfig.social.github,
+        async (accessToken, refreshToken, profile, done) => {
+          try {
+            const user = await authService.handleSocialLogin('github', profile);
+            done(null, user);
+          } catch (err) {
+            done(err);
+          }
+        }
+      ));
+
+      app.get('/auth/github', passport.authenticate('github', { scope: ['user:email'] }));
+
+      app.get('/auth/github/callback',
+        passport.authenticate('github', { session: false }),
+        async (req, res, next) => {
+          try {
+            const tokens = await authService.generateTokens(req.user);
+            await safeAudit({
+              userId: req.user._id,
+              action: 'social_login',
+              status: 'success',
+              details: { provider: 'github' }
+            });
+            await safeWebhook('user.login', { userId: req.user._id, method: 'social', provider: 'github' });
+            logger.logSuccess('GitHub OAuth success');
+            res.json({ success: true, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, user: req.user });
+          } catch (err) {
+            logger.logError(`GitHub OAuth failed: ${err.message}`);
             next(err);
           }
         });
@@ -816,6 +1236,133 @@ function auth(config = {}) {
             });
           } catch (err) {
             logger.logError(`Password strength check failed: ${err.message}`);
+            next(err);
+          }
+        }
+      );
+    }
+
+    // ------------------------------------------
+    // ADMIN USER MANAGEMENT
+    // ------------------------------------------
+    if (finalConfig.features.adminPanel === true) {
+      // List users (paginated, searchable)
+      app.get(
+        '/admin/users',
+        verifyToken,
+        checkRole(['admin']),
+        async (req, res, next) => {
+          try {
+            const { page, limit, search, role } = req.query;
+            const result = await authService.listUsers({
+              page: parseInt(page) || 1,
+              limit: parseInt(limit) || 50,
+              search: search || '',
+              role: role || ''
+            });
+            res.json({ success: true, ...result });
+          } catch (err) {
+            logger.logError(`Admin list users failed: ${err.message}`);
+            next(err);
+          }
+        }
+      );
+
+      // Ban user
+      app.post(
+        '/admin/users/:id/ban',
+        verifyToken,
+        checkRole(['admin']),
+        validators.adminBanValidator,
+        validators.handleValidation,
+        async (req, res, next) => {
+          try {
+            const user = await authService.banUser(req.params.id, req.body.reason || '');
+            await safeAudit({
+              userId: user._id,
+              action: 'user_banned',
+              status: 'success',
+              details: { byAdmin: req.user.id, reason: req.body.reason || '' }
+            });
+            logger.logSuccess(`User banned: ${user.email}`);
+            res.json({ success: true, message: 'User banned', user: { id: user._id, email: user.email } });
+          } catch (err) {
+            logger.logError(`Admin ban user failed: ${err.message}`);
+            next(err);
+          }
+        }
+      );
+
+      // Unban user
+      app.post(
+        '/admin/users/:id/unban',
+        verifyToken,
+        checkRole(['admin']),
+        validators.adminIdParamValidator,
+        validators.handleValidation,
+        async (req, res, next) => {
+          try {
+            const user = await authService.unbanUser(req.params.id);
+            await safeAudit({
+              userId: user._id,
+              action: 'user_unbanned',
+              status: 'success',
+              details: { byAdmin: req.user.id }
+            });
+            logger.logSuccess(`User unbanned: ${user.email}`);
+            res.json({ success: true, message: 'User unbanned', user: { id: user._id, email: user.email } });
+          } catch (err) {
+            logger.logError(`Admin unban user failed: ${err.message}`);
+            next(err);
+          }
+        }
+      );
+
+      // Set user role
+      app.patch(
+        '/admin/users/:id/role',
+        verifyToken,
+        checkRole(['admin']),
+        validators.adminRoleValidator,
+        validators.handleValidation,
+        async (req, res, next) => {
+          try {
+            const user = await authService.setUserRole(req.params.id, req.body.role);
+            await safeAudit({
+              userId: user._id,
+              action: 'role_changed',
+              status: 'success',
+              details: { role: req.body.role, byAdmin: req.user.id }
+            });
+            logger.logSuccess(`Role changed for ${user.email} to ${req.body.role}`);
+            res.json({ success: true, message: 'Role updated', user: { id: user._id, email: user.email, role: user.role } });
+          } catch (err) {
+            logger.logError(`Admin set role failed: ${err.message}`);
+            next(err);
+          }
+        }
+      );
+
+      // Delete user
+      app.delete(
+        '/admin/users/:id',
+        verifyToken,
+        checkRole(['admin']),
+        validators.adminIdParamValidator,
+        validators.handleValidation,
+        async (req, res, next) => {
+          try {
+            const result = await authService.deleteUser(req.params.id);
+            await safeAudit({
+              userId: req.params.id,
+              action: 'user_deleted',
+              status: 'success',
+              details: { byAdmin: req.user.id }
+            });
+            logger.logSuccess(`User deleted: ${req.params.id}`);
+            res.json({ success: true, ...result });
+          } catch (err) {
+            logger.logError(`Admin delete user failed: ${err.message}`);
             next(err);
           }
         }

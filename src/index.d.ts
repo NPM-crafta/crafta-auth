@@ -39,10 +39,24 @@ export interface SocialGoogleConfig {
   callbackURL: string;
 }
 
+export interface SocialFacebookConfig {
+  clientID: string;
+  clientSecret: string;
+  callbackURL: string;
+  profileFields?: string[];
+}
+
+export interface SocialGitHubConfig {
+  clientID: string;
+  clientSecret: string;
+  callbackURL: string;
+  scope?: string[];
+}
+
 export interface SocialConfig {
   google?: SocialGoogleConfig | null;
-  facebook?: any;
-  github?: any;
+  facebook?: SocialFacebookConfig | null;
+  github?: SocialGitHubConfig | null;
 }
 
 export interface EnvConfig {
@@ -95,6 +109,108 @@ export interface AuthFeaturesConfig {
   socialAccountLinking?: boolean;
   sessionManagement?: boolean;
   passwordStrengthMeter?: boolean;
+  emailOtp?: boolean;
+  adminPanel?: boolean;
+  passkeys?: boolean;
+  apiKeys?: boolean;
+  deviceAuth?: boolean;
+  /**
+   * v2.7.0 — refresh-token replay detection with token-family revocation.
+   * When a rotated (already-used) refresh token is presented again, every
+   * refresh token and all live JWTs for the user are revoked and the
+   * request fails with AUTH_REFRESH_REUSED. Default: false.
+   */
+  refreshSecurity?: boolean;
+}
+
+export interface OtpConfig {
+  ttlMs?: number;
+  digits?: number;
+  maxAttempts?: number;
+}
+
+export interface PasskeyCredential {
+  id: string;
+  name?: string;
+  cose?: {
+    kty: number;
+    crv?: number;
+    x?: string;
+    y?: string;
+    n?: string;
+    e?: string;
+  };
+  signCount?: number;
+  createdAt?: Date;
+}
+
+export interface PasskeyConfig {
+  relyingPartyName?: string;
+  relyingPartyId?: string;
+  ttlMs?: number;
+  requireUserVerification?: boolean;
+}
+
+export interface ApiKeyConfig {
+  /** Max active (non-revoked) keys per user. Default: 10 */
+  maxPerUser?: number;
+  /** Default key lifetime in days when expiresAt is not given. Default: null (no expiry) */
+  defaultTtlDays?: number | null;
+}
+
+export interface ApiKeyInfo {
+  id: string;
+  name: string;
+  scopes: string[];
+  prefix: string;
+  createdAt: Date;
+  lastUsedAt: Date | null;
+  lastUsedIp: string | null;
+  expiresAt: Date | null;
+  revokedAt: Date | null;
+  active: boolean;
+}
+
+export interface CreateApiKeyResult {
+  apiKey: ApiKeyInfo;
+  /** Raw key — returned only once, at creation. Store it; it is not retrievable. */
+  rawKey: string;
+}
+
+export interface DeviceAuthConfig {
+  /** Seconds until a device grant expires. Default: 600 (RFC 8628 floor) */
+  expiresIn?: number;
+  /** Suggested polling interval in seconds. Default: 5 */
+  interval?: number;
+  /** Consecutive no-progress polls before a slow_down is signalled. Default: 3 */
+  slowDownAfter?: number;
+}
+
+export interface DeviceAuthorizationResponse {
+  device_code: string;
+  user_code: string;
+  verification_uri: string;
+  verification_uri_complete: string;
+  interval: number;
+  expires_in: number;
+}
+
+export type DevicePollStatus = 'pending' | 'slow_down' | 'authorized';
+
+export interface DevicePollResult {
+  status: DevicePollStatus;
+  interval?: number;
+}
+
+export interface DeviceTokenResult {
+  access_token: string;
+  refresh_token: string;
+  token_type: 'Bearer';
+  user: {
+    id: string;
+    email: string;
+    role: string;
+  };
 }
 
 export interface CraftaAuthRoutes {
@@ -153,6 +269,29 @@ export interface AuthConfig {
   webhooks?: WebhookConfig;
   session?: SessionConfig;
   lockout?: LockoutConfig;
+  otp?: OtpConfig;
+  passkeys?: PasskeyConfig;
+  apiKeys?: ApiKeyConfig;
+  deviceAuth?: DeviceAuthConfig;
+}
+
+export interface AdminUser {
+  _id: string;
+  email: string;
+  role: string;
+  isVerified: boolean;
+  isBanned: boolean;
+  bannedAt?: Date;
+  bannedReason?: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface AdminListResult {
+  users: AdminUser[];
+  total: number;
+  page: number;
+  pages: number;
 }
 
 export class ApiError extends Error {
@@ -171,6 +310,7 @@ export class ApiError extends Error {
   static invalidCredentials(message?: string, details?: any): ApiError;
   static invalidToken(message?: string, details?: any): ApiError;
   static expiredToken(message?: string, details?: any): ApiError;
+  static refreshTokenReused(message?: string, details?: any): ApiError;
   static emailNotVerified(message?: string, details?: any): ApiError;
   static twoFactorRequired(message?: string, details?: any): ApiError;
   static twoFactorFailed(message?: string, details?: any): ApiError;
@@ -205,6 +345,24 @@ export interface AuthService {
   handleSocialLogin(provider: string, profile: any): Promise<any>;
   linkSocialAccount(userId: string, provider: string, providerId: string): Promise<any>;
   unlinkSocialAccount(userId: string, provider: string): Promise<any>;
+  requestEmailOtp(email: string, deviceInfo: any): Promise<any>;
+  verifyEmailOtp(email: string, code: string, deviceInfo: any): Promise<any>;
+  listUsers(filters?: any): Promise<AdminListResult>;
+  banUser(userId: string, reason?: string): Promise<any>;
+  unbanUser(userId: string): Promise<any>;
+  setUserRole(userId: string, role: string): Promise<any>;
+  deleteUser(userId: string): Promise<any>;
+  beginPasskeyRegistration(userId: string, displayName?: string): Promise<any>;
+  completePasskeyRegistration(userId: string, response: any, displayName?: string): Promise<any>;
+  beginPasskeyLogin(email: string, deviceInfo?: any): Promise<any>;
+  verifyPasskeyLogin(email: string, response: any, deviceInfo?: any): Promise<any>;
+  removePasskey(userId: string, credentialId: string): Promise<any>;
+  createApiKey(userId: string, opts?: { name?: string; scopes?: string[]; expiresAt?: Date | string }): Promise<CreateApiKeyResult>;
+  listApiKeys(userId: string): Promise<ApiKeyInfo[]>;
+  revokeApiKey(userId: string, keyId: string, reason?: string): Promise<ApiKeyInfo | null>;
+  deviceAuthorize(opts?: { deviceId?: string; clientIp?: string }): Promise<DeviceAuthorizationResponse>;
+  deviceApprove(userId: string, userCode: string, deviceId?: string): Promise<any>;
+  deviceToken(deviceCode: string, deviceInfo?: any): Promise<DevicePollResult | DeviceTokenResult>;
 }
 
 export interface RoleService {

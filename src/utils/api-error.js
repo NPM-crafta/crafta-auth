@@ -67,6 +67,10 @@ class ApiError extends Error {
     return new ApiError(message, 'AUTH_EXPIRED_TOKEN', 401, details);
   }
 
+  static refreshTokenReused(message = 'Refresh token reuse detected; all sessions revoked', details) {
+    return new ApiError(message, 'AUTH_REFRESH_REUSED', 401, details);
+  }
+
   static emailNotVerified(message = 'Email not verified', details) {
     return new ApiError(message, 'AUTH_EMAIL_NOT_VERIFIED', 403, details);
   }

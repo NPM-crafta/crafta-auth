@@ -18,12 +18,19 @@ Production-ready authentication library for Crafta apps, featuring plug-and-play
 9. **Session Management**: Full session control with per-user session limits and global logout.
 10. **Webhooks**: Real-time event notifications for auth lifecycle events (registered, login, logout, password change).
 11. **Passwordless Login**: Magic link authentication.
-12. **Standardized Error Handling**: Unified error format with 19 distinct `AUTH_*` codes.
+12. **Standardized Error Handling**: Unified error format with 20 distinct `AUTH_*` codes.
 13. **CORS Middleware**: Explicit origin whitelisting for secure cross-origin requests.
 14. **Customizable Fields**: Flexible user model customization.
 15. **Social Account Linking**: Link Google/GitHub/Facebook to existing password accounts.
 16. **Device Trust**: Trusted devices can skip 2FA requirements.
 17. **Password Strength Meter**: Real-time password strength feedback API.
+18. **Email OTP Login**: Passwordless sign-in via 6-digit one-time email codes.
+19. **Admin User Management**: List, ban/unban, role change, and delete users from an admin API.
+20. **Social OAuth**: Fully wired Google, Facebook, and GitHub login flows.
+21. **Passkeys (WebAuthn)**: Passwordless FIDO2 login — Face ID, Touch ID, Windows Hello, security keys. Multiple passkeys per user, full server-side signature verification, zero added dependencies.
+22. **API Key Management**: Per-user, scoped API keys (`X-Api-Key`). Keys are hashed at rest (SHA-256), shown once at creation, and can be listed, revoked, and mass-revoked on account ban.
+23. **OAuth Device Authorization (RFC 8628)**: Headless login for CLIs, TVs, and kiosks — type a short user code on any device, poll with the device code, get tokens when approved.
+24. **Refresh-Token Replay Detection (v2.7.0)**: With `features.refreshSecurity`, rotated refresh tokens are marked (not deleted), so if a used token is presented again the whole token family is revoked, all live JWTs are invalidated via session-version bump, an audit event and webhook fire, and the request is rejected with `AUTH_REFRESH_REUSED`.
 
 ## Install
 ```bash
@@ -81,9 +88,36 @@ auth({
     auditLogs: true,
     webhooks: false,
     rateLimit: true,
-    csrf: false
+    csrf: false,
+    emailOtp: false,
+    adminPanel: false,
+    passkeys: false,
+    apiKeys: false,
+    deviceAuth: false,
+    refreshSecurity: false
+  },
+  passkeys: {
+    relyingPartyName: 'My App',
+    relyingPartyId: 'myapp.com',
+    ttlMs: 600000
+  },
+  apiKeys: {
+    maxPerUser: 10,
+    defaultTtlDays: 90
+  },
+  deviceAuth: {
+    expiresIn: 600,
+    interval: 5
   }
 })(app);
+```
+
+## API Key Usage
+With `features.apiKeys: true`, protect any route with the built-in middleware:
+```javascript
+app.use('/api/data', app.apiKeyService.apiKeyAuth('read'), (req, res) => {
+  // req.user and req.apiKey are attached
+});
 ```
 
 ## Email Setup
@@ -188,6 +222,7 @@ await app.roleService.createRole({
 | `AUTH_UNAUTHORIZED` | Authentication required | 401 |
 | `AUTH_INVALID_CREDENTIALS` | Invalid email or password | 401 |
 | `AUTH_INVALID_TOKEN` | Token invalid or missing | 401 |
+| `AUTH_REFRESH_REUSED` | Rotated refresh token re-presented; all sessions revoked (v2.7.0) | 401 |
 | `AUTH_EXPIRED_TOKEN` | Token expired | 401 |
 | `AUTH_2FA_FAILED` | Invalid 2FA code | 401 |
 | `AUTH_FORBIDDEN` | Insufficient permissions | 403 |

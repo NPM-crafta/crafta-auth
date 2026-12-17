@@ -45,6 +45,12 @@ function inferFeatureFlags(authConfig = {}) {
     sessionManagement: authConfig.features?.sessionManagement === true,
     passwordStrengthMeter: authConfig.features?.passwordStrengthMeter === true,
     passwordless: authConfig.features?.passwordless === true,
+    emailOtp: authConfig.features?.emailOtp === true,
+    adminPanel: authConfig.features?.adminPanel === true,
+    passkeys: authConfig.features?.passkeys === true,
+    apiKeys: authConfig.features?.apiKeys === true,
+    deviceAuth: authConfig.features?.deviceAuth === true,
+    refreshSecurity: authConfig.features?.refreshSecurity === true,
     webhooks: !!authConfig.webhooks?.url,
     auditLogs: authConfig.features?.auditLogs !== false
   };

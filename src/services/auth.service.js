@@ -145,15 +145,35 @@ class AuthService {
 
   /* ---------------------------------------------
         REFRESH TOKEN (SECURE)
+        v2.7.0: with features.refreshSecurity enabled, rotated tokens are
+        marked revoked instead of deleted so a re-presented (replayed) token
+        is detected. A detected replay revokes every refresh token, bumps
+        the session version (killing all live JWTs), audits the event, and
+        rejects the request with AUTH_REFRESH_REUSED.
   --------------------------------------------- */
   async refreshToken(refreshToken) {
-    // find only valid (non-expired) tokens
-    const user = await User.findByRefreshToken(refreshToken);
+    const refreshSecurity = this.config?.features?.refreshSecurity === true;
 
-    if (!user) throw ApiError.invalidToken();
+    let user;
+    let entry;
 
-    // Refresh token rotation (best practice)
-    user.revokeRefreshToken(refreshToken);
+    if (refreshSecurity) {
+      ({ user, entry } = await User.findRefreshTokenEntry(refreshToken));
+      if (!user) throw ApiError.invalidToken();
+
+      // Replayed token — it was already rotated (or revoked). Kill the family.
+      if (entry && entry.revoked) {
+        await this.handleRefreshTokenReplay(user, entry);
+        throw ApiError.refreshTokenReused();
+      }
+    } else {
+      user = await User.findByRefreshToken(refreshToken);
+      if (!user) throw ApiError.invalidToken();
+    }
+
+    // Refresh token rotation (best practice). When refreshSecurity is on,
+    // keep the old entry around (marked revoked) for replay detection.
+    user.revokeRefreshToken(refreshToken, refreshSecurity);
     await user.save();
 
     const tokens = await this.generateTokens(user);
@@ -163,6 +183,41 @@ class AuthService {
       status: 'success'
     });
     return { ...tokens, user };
+  }
+
+  /**
+   * v2.7.0 — replay response: revoke the entire refresh-token family and
+   * bump the session version so every live JWT for this user is invalidated.
+   * Fires an audit entry and a webhook so operators can react.
+   */
+  async handleRefreshTokenReplay(user, entry) {
+    user.revokeAllRefreshTokens();
+    if (this.config.sessionService) {
+      await this.config.sessionService.bumpSessionVersion(user);
+    } else {
+      user.sessionVersion = (user.sessionVersion || 0) + 1;
+      await user.save();
+    }
+
+    await this.logAudit({
+      userId: user._id,
+      action: 'refresh_token_replay',
+      status: 'failure',
+      details: {
+        tokenPrefix: entry?.token ? entry.token.slice(0, 8) : undefined,
+        reason: 'rotated_refresh_token_replayed'
+      }
+    });
+
+    if (this.config.webhookService) {
+      try {
+        await this.config.webhookService.emit('user.refresh_token_replay', {
+          userId: user._id
+        });
+      } catch (_err) {
+        // webhook failures never block security responses
+      }
+    }
   }
 
   /* ---------------------------------------------
@@ -471,6 +526,361 @@ class AuthService {
     });
 
     return { unlinked: true, user };
+  }
+
+  /* ---------------------------------------------
+        EMAIL OTP LOGIN (PASSWORDLESS)
+  --------------------------------------------- */
+  async requestEmailOtp(email, deviceInfo = {}) {
+    const user = await User.findOne({ email });
+    if (!user) {
+      // Do NOT reveal account existence
+      return { sent: true };
+    }
+
+    if (user.isBanned) {
+      throw ApiError.forbidden('Account is banned');
+    }
+
+    const otp = this.config.otpService.generateCode();
+    await user.setEmailOtp(otp.hash, this.config.otpService.ttlMs);
+
+    await this.emailService.sendEmailOtp(user, otp.code);
+    await this.logAudit({
+      userId: user._id,
+      action: 'email_otp_request',
+      status: 'success',
+      details: { ip: deviceInfo.ip, userAgent: deviceInfo.userAgent }
+    });
+
+    return { sent: true };
+  }
+
+  async verifyEmailOtp(email, code, deviceInfo = {}) {
+    const user = await User.findOne({ email });
+    if (!user) throw ApiError.invalidCredentials('Invalid or expired code');
+
+    if (user.isBanned) {
+      throw ApiError.forbidden('Account is banned');
+    }
+
+    const ok = await user.verifyEmailOtp(code, this.config.otpService);
+    if (!ok) throw ApiError.invalidCredentials('Invalid or expired code');
+
+    // Successful OTP login — regenerate session id, create session, issue tokens
+    await this.regenerateSessionIdOnLogin(user);
+    const session = await this.config.sessionService.createSession(user, deviceInfo);
+    if (session) {
+      await this.config.sessionService.touchSession(user, session.sessionId);
+    }
+
+    const tokens = await this.generateTokens(user);
+    await this.logAudit({
+      userId: user._id,
+      action: 'login',
+      status: 'success',
+      details: { method: 'email_otp' }
+    });
+
+    return { ...tokens, user, method: 'email_otp' };
+  }
+
+  /* ---------------------------------------------
+        ADMIN USER MANAGEMENT
+  --------------------------------------------- */
+  async listUsers({ page = 1, limit = 50, search = '', role } = {}) {
+    const query = {};
+    if (search) {
+      query.$or = [
+        { email: { $regex: search, $options: 'i' } },
+        { 'customFields.name': { $regex: search, $options: 'i' } }
+      ];
+    }
+    if (role) query.role = role;
+
+    const skip = (page - 1) * limit;
+    const [users, total] = await Promise.all([
+      User.find(query)
+        .select('-password -passwordHistory -refreshTokens -emailOtpHash -emailOtpExpires')
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit),
+      User.countDocuments(query)
+    ]);
+
+    return {
+      users,
+      total,
+      page,
+      pages: Math.ceil(total / limit)
+    };
+  }
+
+  async banUser(userId, reason = '') {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+    if (user.role === 'admin') throw ApiError.forbidden('Cannot ban an admin');
+
+    await user.ban(reason);
+    // Revoke every active API key so a banned account can't call the API
+    if (this.config.apiKeyService) {
+      await this.config.apiKeyService.revokeAllForUser(user._id);
+    }
+    await this.logAudit({
+      userId: user._id,
+      action: 'user_banned',
+      status: 'success',
+      details: { reason }
+    });
+
+    return user;
+  }
+
+  async unbanUser(userId) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+
+    await user.unban();
+    await this.logAudit({
+      userId: user._id,
+      action: 'user_unbanned',
+      status: 'success'
+    });
+
+    return user;
+  }
+
+  async setUserRole(userId, role) {
+    const allowed = ['user', 'admin', 'moderator'];
+    if (!allowed.includes(role)) {
+      throw ApiError.validation('Invalid role');
+    }
+
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+
+    user.role = role;
+    // Role change should invalidate existing sessions
+    user.sessionVersion = (user.sessionVersion || 0) + 1;
+    await user.save();
+
+    await this.logAudit({
+      userId: user._id,
+      action: 'role_changed',
+      status: 'success',
+      details: { role }
+    });
+
+    return user;
+  }
+
+  async deleteUser(userId) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+    if (user.role === 'admin') throw ApiError.forbidden('Cannot delete an admin');
+
+    await user.deleteOne();
+    await this.logAudit({
+      userId,
+      action: 'user_deleted',
+      status: 'success'
+    });
+
+    return { deleted: true };
+  }
+
+  /* ---------------------------------------------
+        PASSKEYS (WEBAUTHN / FIDO2)
+  --------------------------------------------- */
+  async beginPasskeyRegistration(userId, displayName) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+
+    const { options, challenge } = await this.config.passkeyService.beginRegistration(user, displayName);
+    return { options, challenge };
+  }
+
+  async completePasskeyRegistration(userId, response, displayName) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+
+    const credential = await this.config.passkeyService.completeRegistration(user, response, displayName);
+    await this.logAudit({
+      userId,
+      action: 'passkey_registered',
+      status: 'success',
+      details: { name: credential.name }
+    });
+
+    return { registered: true, credential };
+  }
+
+  async beginPasskeyLogin(email, deviceInfo = {}) {
+    const user = await User.findOne({ email });
+    if (!user) throw ApiError.badRequest('No passkeys registered');
+    if (user.isBanned) throw ApiError.forbidden('Account is banned');
+    if (!(user.passkeys || []).length) {
+      throw ApiError.badRequest('No passkeys registered for this user');
+    }
+
+    const { options, challenge } = await this.config.passkeyService.beginAuthentication(user);
+    return { options, challenge };
+  }
+
+  async verifyPasskeyLogin(email, response, deviceInfo = {}) {
+    const user = await User.findOne({ email });
+    if (!user) throw ApiError.badRequest('No passkeys registered');
+    if (user.isBanned) throw ApiError.forbidden('Account is banned');
+
+    await this.config.passkeyService.completeAuthentication(user, response);
+
+    await this.regenerateSessionIdOnLogin(user);
+    const session = await this.config.sessionService.createSession(user, deviceInfo);
+    if (session) {
+      await this.config.sessionService.touchSession(user, session.sessionId);
+    }
+
+    const tokens = await this.generateTokens(user);
+    await this.logAudit({
+      userId: user._id,
+      action: 'login',
+      status: 'success',
+      details: { method: 'passkey' }
+    });
+
+    return { ...tokens, user, method: 'passkey' };
+  }
+
+  async removePasskey(userId, credentialId) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+
+    const remaining = await this.config.passkeyService.removePasskey(user, credentialId);
+    await this.logAudit({
+      userId,
+      action: 'passkey_removed',
+      status: 'success',
+      details: { credentialId }
+    });
+
+    return { remaining };
+  }
+
+  /* ---------------------------------------------
+        API KEY MANAGEMENT (v2.6.0)
+  --------------------------------------------- */
+  async createApiKey(userId, { name, scopes, expiresAt } = {}) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+    if (user.isBanned) throw ApiError.forbidden('Account is banned');
+
+    const { apiKey, rawKey } = await this.config.apiKeyService.create(user._id, {
+      name, scopes, expiresAt
+    });
+    await this.logAudit({
+      userId,
+      action: 'api_key_created',
+      status: 'success',
+      details: { name: apiKey.name, prefix: apiKey.prefix, scopes: apiKey.scopes }
+    });
+
+    return { ...apiKey, rawKey };
+  }
+
+  async listApiKeys(userId) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+    return this.config.apiKeyService.list(userId);
+  }
+
+  async revokeApiKey(userId, keyId, reason) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+
+    const revoked = await this.config.apiKeyService.revoke(userId, keyId, reason);
+    if (!revoked) throw ApiError.notFound('API key not found');
+    await this.logAudit({
+      userId,
+      action: 'api_key_revoked',
+      status: 'success',
+      details: { keyId, reason: revoked.revokedAt ? (reason || 'user') : undefined }
+    });
+
+    return { revoked: true, key: revoked };
+  }
+
+  /* ---------------------------------------------
+        OAUTH DEVICE GRANT (RFC 8628) — v2.6.0
+  --------------------------------------------- */
+
+  /**
+   * Device requests a code. Returns the device_code (secret) plus the
+   * user_code the human types at the verification URI.
+   */
+  async deviceAuthorize({ deviceId, clientIp } = {}) {
+    const grant = await this.config.deviceAuthService.createGrant({
+      deviceId, clientIp
+    });
+    await this.logAudit({
+      action: 'device_code_issued',
+      status: 'success',
+      details: { deviceId: deviceId || null, userCode: grant.user_code }
+    });
+    return grant;
+  }
+
+  /**
+   * Logged-in user approves a user_code (typed at /auth/device/verify).
+   * The device then polls /auth/device/token with its device_code.
+   */
+  async deviceApprove(userId, userCode, deviceId) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+    if (user.isBanned) throw ApiError.forbidden('Account is banned');
+
+    const approval = await this.config.deviceAuthService.approve(userCode, user, deviceId);
+    await this.logAudit({
+      userId,
+      action: 'device_code_approved',
+      status: 'success',
+      details: { userCode: approval.userCode, deviceId: deviceId || null }
+    });
+    return { approved: true, userCode: approval.userCode };
+  }
+
+  /**
+   * Device polls with its device_code. Either:
+   *   { status: 'pending' | 'slow_down' }
+   *   { status: 'authorized', user, tokens }  — tokens issued exactly once
+   */
+  async deviceToken(deviceCode, deviceInfo = {}) {
+    const result = await this.config.deviceAuthService.poll(deviceCode);
+
+    if (result.status === 'pending' || result.status === 'slow_down') {
+      return { status: result.status, interval: result.interval };
+    }
+
+    // authorized — mint tokens once, then mark verified (single-use)
+    const user = await User.findById(result.user);
+    if (!user || user.isBanned) {
+      await this.config.deviceAuthService.markVerified(deviceCode);
+      throw ApiError.unauthorized('Device code owner is not available');
+    }
+
+    await this.regenerateSessionIdOnLogin(user);
+    const session = await this.config.sessionService.createSession(user, deviceInfo);
+    if (session) await this.config.sessionService.touchSession(user, session.sessionId);
+
+    const tokens = await this.generateTokens(user);
+    await this.config.deviceAuthService.markVerified(deviceCode);
+    await this.logAudit({
+      userId: user._id,
+      action: 'login',
+      status: 'success',
+      details: { method: 'device_grant', deviceId: deviceInfo.deviceId || null }
+    });
+
+    return { status: 'authorized', user, ...tokens };
   }
 }
 

@@ -11,7 +11,12 @@ const SALT_ROUNDS = Number(process.env.SALT_ROUNDS) || 12;
 const refreshTokenSchema = new mongoose.Schema({
   token: { type: String, required: true },
   expires: { type: Date, required: true },
-  createdAt: { type: Date, default: Date.now }
+  createdAt: { type: Date, default: Date.now },
+  // v2.7.0 — refresh-token replay detection: rotated tokens are marked
+  // revoked (instead of hard-deleted) so a re-played token can be detected
+  // and the whole family can be killed.
+  revoked: { type: Boolean, default: false },
+  revokedAt: { type: Date }
 }, { _id: false });
 
 const userSchema = new mongoose.Schema({
@@ -76,6 +81,27 @@ const userSchema = new mongoose.Schema({
   lockUntil: { type: Date, select: false },
   twoFactorSecret: { type: String, select: false },
   twoFactorEnabled: { type: Boolean, default: false },
+  // Email OTP login (passwordless one-time codes)
+  emailOtpHash: { type: String, select: false },
+  emailOtpExpires: { type: Date, select: false },
+  emailOtpAttempts: { type: Number, default: 0, select: false },
+  // Passkeys (WebAuthn / FIDO2 passwordless credentials)
+  passkeyNonce: { type: String, select: false },
+  passkeyNonceExpires: { type: Date, select: false },
+  passkeys: {
+    type: [{
+      id: String,
+      name: String,
+      cose: mongoose.Schema.Types.Mixed,
+      signCount: { type: Number, default: 0 },
+      createdAt: { type: Date, default: Date.now }
+    }],
+    default: []
+  },
+  // Admin ban management
+  isBanned: { type: Boolean, default: false },
+  bannedAt: { type: Date },
+  bannedReason: { type: String },
   refreshTokens: { type: [refreshTokenSchema], default: [] },
   sessionVersion: { type: Number, default: 0 },
   customFields: { type: mongoose.Schema.Types.Mixed }
@@ -149,8 +175,18 @@ userSchema.methods.addRefreshToken = async function (tokenString, expiresAt) {
   return tokenString;
 };
 
-// Revoke a specific refresh token (by token string)
-userSchema.methods.revokeRefreshToken = async function (tokenString) {
+// Revoke a specific refresh token (by token string).
+// `markOnly` (v2.7.0): mark the entry revoked instead of removing it,
+// so a re-played token is still detectable.
+userSchema.methods.revokeRefreshToken = async function (tokenString, markOnly = false) {
+  if (markOnly) {
+    const entry = (this.refreshTokens || []).find(t => t.token === tokenString);
+    if (entry && !entry.revoked) {
+      entry.revoked = true;
+      entry.revokedAt = new Date();
+    }
+    return;
+  }
   this.refreshTokens = (this.refreshTokens || []).filter(t => t.token !== tokenString);
 };
 
@@ -171,7 +207,7 @@ userSchema.methods.pruneExpiredRefreshTokens = async function () {
 
 // Safe update: apply only allowed fields and save
 userSchema.methods.safeUpdate = async function (updates = {}) {
-  const forbidden = ['password', 'role', 'refreshTokens', 'isVerified', 'verificationToken', '_id', 'twoFactorSecret'];
+  const forbidden = ['password', 'role', 'refreshTokens', 'isVerified', 'verificationToken', '_id', 'twoFactorSecret', 'passkeys', 'passkeyNonce', 'passkeyNonceExpires'];
   forbidden.forEach(f => delete updates[f]);
   Object.assign(this, updates);
   await this.save();
@@ -292,6 +328,76 @@ userSchema.methods.verifyBackupCode = async function (rawCode, mfaService) {
   return true;
 };
 
+//
+// EMAIL OTP METHODS
+//
+
+// Store a hashed OTP with expiry
+userSchema.methods.setEmailOtp = async function (hash, ttlMs = 10 * 60 * 1000) {
+  this.emailOtpHash = hash;
+  this.emailOtpExpires = new Date(Date.now() + ttlMs);
+  this.emailOtpAttempts = 0;
+  await this.save();
+};
+
+// Verify a submitted OTP code (rate-limited attempts, auto-expiry)
+userSchema.methods.verifyEmailOtp = async function (rawCode, otpService) {
+  if (!otpService || !this.emailOtpHash || !this.emailOtpExpires) return false;
+
+  // Expired
+  if (new Date(this.emailOtpExpires) < new Date()) {
+    return false;
+  }
+
+  // Attempt cap (default 5)
+  const maxAttempts = this.emailOtpAttempts >= 5;
+  if (maxAttempts) return false;
+
+  const ok = otpService.verifyHash(rawCode, this.emailOtpHash);
+  if (!ok) {
+    this.emailOtpAttempts = (this.emailOtpAttempts || 0) + 1;
+    await this.save();
+    return false;
+  }
+
+  // Success — consume OTP
+  this.emailOtpHash = undefined;
+  this.emailOtpExpires = undefined;
+  this.emailOtpAttempts = 0;
+  await this.save();
+  return true;
+};
+
+// Clear any pending OTP
+userSchema.methods.clearEmailOtp = async function () {
+  this.emailOtpHash = undefined;
+  this.emailOtpExpires = undefined;
+  this.emailOtpAttempts = 0;
+  await this.save();
+};
+
+//
+// ADMIN BAN METHODS
+//
+
+// Ban a user
+userSchema.methods.ban = async function (reason = '') {
+  this.isBanned = true;
+  this.bannedAt = new Date();
+  this.bannedReason = reason;
+  this.refreshTokens = []; // revoke all sessions on ban
+  this.sessionVersion = (this.sessionVersion || 0) + 1;
+  await this.save();
+};
+
+// Unban a user
+userSchema.methods.unban = async function () {
+  this.isBanned = false;
+  this.bannedAt = undefined;
+  this.bannedReason = undefined;
+  await this.save();
+};
+
 // Static helper: find user by refresh token and prune expired ones while returning valid user
 userSchema.statics.findByRefreshToken = async function (tokenString) {
   // first prune expired tokens across users (optional heavy op, but targeted query below helps)
@@ -301,6 +407,21 @@ userSchema.statics.findByRefreshToken = async function (tokenString) {
     'refreshTokens.token': tokenString,
     'refreshTokens.expires': { $gt: now }
   }).exec();
+};
+
+// v2.7.0 — find the user that holds this refresh token, reporting the
+// matched entry. A revoked entry means the token was already rotated
+// (or killed) and re-presenting it is a replay attempt.
+userSchema.statics.findRefreshTokenEntry = async function (tokenString) {
+  const now = Date.now();
+  const user = await this.findOne({
+    'refreshTokens.token': tokenString,
+    'refreshTokens.expires': { $gt: now }
+  }).exec();
+
+  if (!user) return { user: null, entry: null };
+  const entry = (user.refreshTokens || []).find(t => t.token === tokenString) || null;
+  return { user, entry };
 };
 
 module.exports = mongoose.model('User', userSchema);
