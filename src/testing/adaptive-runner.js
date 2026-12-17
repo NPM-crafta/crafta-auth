@@ -50,6 +50,7 @@ function inferFeatureFlags(authConfig = {}) {
     passkeys: authConfig.features?.passkeys === true,
     apiKeys: authConfig.features?.apiKeys === true,
     deviceAuth: authConfig.features?.deviceAuth === true,
+    refreshSecurity: authConfig.features?.refreshSecurity === true,
     webhooks: !!authConfig.webhooks?.url,
     auditLogs: authConfig.features?.auditLogs !== false
   };

@@ -114,6 +114,13 @@ export interface AuthFeaturesConfig {
   passkeys?: boolean;
   apiKeys?: boolean;
   deviceAuth?: boolean;
+  /**
+   * v2.7.0 — refresh-token replay detection with token-family revocation.
+   * When a rotated (already-used) refresh token is presented again, every
+   * refresh token and all live JWTs for the user are revoked and the
+   * request fails with AUTH_REFRESH_REUSED. Default: false.
+   */
+  refreshSecurity?: boolean;
 }
 
 export interface OtpConfig {
@@ -303,6 +310,7 @@ export class ApiError extends Error {
   static invalidCredentials(message?: string, details?: any): ApiError;
   static invalidToken(message?: string, details?: any): ApiError;
   static expiredToken(message?: string, details?: any): ApiError;
+  static refreshTokenReused(message?: string, details?: any): ApiError;
   static emailNotVerified(message?: string, details?: any): ApiError;
   static twoFactorRequired(message?: string, details?: any): ApiError;
   static twoFactorFailed(message?: string, details?: any): ApiError;

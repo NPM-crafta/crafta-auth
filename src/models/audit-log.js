@@ -26,7 +26,23 @@ const auditLogSchema = new mongoose.Schema({
       'account_locked',
       'refresh_token',
       'backup_codes_generated',
-      'social_login'
+      'social_login',
+      // v2.2+ flows
+      'account_linked',
+      'account_unlinked',
+      'user_banned',
+      'user_unbanned',
+      'user_deleted',
+      'email_otp_request',
+      'email_otp_verified',
+      'passkey_registered',
+      'passkey_removed',
+      'api_key_created',
+      'api_key_revoked',
+      'device_code_issued',
+      'device_code_approved',
+      // v2.7.0
+      'refresh_token_replay'
     ]
   },
   ipAddress: { type: String, default: '' },

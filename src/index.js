@@ -78,7 +78,8 @@ const defaultConfig = {
     adminPanel: false,
     passkeys: false,
     apiKeys: false,
-    deviceAuth: false
+    deviceAuth: false,
+    refreshSecurity: false
   },
   env: {
     JWT_SECRET: process.env.JWT_SECRET || 'crafta-auth-dev-secret'

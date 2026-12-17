@@ -145,15 +145,35 @@ class AuthService {
 
   /* ---------------------------------------------
         REFRESH TOKEN (SECURE)
+        v2.7.0: with features.refreshSecurity enabled, rotated tokens are
+        marked revoked instead of deleted so a re-presented (replayed) token
+        is detected. A detected replay revokes every refresh token, bumps
+        the session version (killing all live JWTs), audits the event, and
+        rejects the request with AUTH_REFRESH_REUSED.
   --------------------------------------------- */
   async refreshToken(refreshToken) {
-    // find only valid (non-expired) tokens
-    const user = await User.findByRefreshToken(refreshToken);
+    const refreshSecurity = this.config?.features?.refreshSecurity === true;
 
-    if (!user) throw ApiError.invalidToken();
+    let user;
+    let entry;
 
-    // Refresh token rotation (best practice)
-    user.revokeRefreshToken(refreshToken);
+    if (refreshSecurity) {
+      ({ user, entry } = await User.findRefreshTokenEntry(refreshToken));
+      if (!user) throw ApiError.invalidToken();
+
+      // Replayed token — it was already rotated (or revoked). Kill the family.
+      if (entry && entry.revoked) {
+        await this.handleRefreshTokenReplay(user, entry);
+        throw ApiError.refreshTokenReused();
+      }
+    } else {
+      user = await User.findByRefreshToken(refreshToken);
+      if (!user) throw ApiError.invalidToken();
+    }
+
+    // Refresh token rotation (best practice). When refreshSecurity is on,
+    // keep the old entry around (marked revoked) for replay detection.
+    user.revokeRefreshToken(refreshToken, refreshSecurity);
     await user.save();
 
     const tokens = await this.generateTokens(user);
@@ -163,6 +183,41 @@ class AuthService {
       status: 'success'
     });
     return { ...tokens, user };
+  }
+
+  /**
+   * v2.7.0 — replay response: revoke the entire refresh-token family and
+   * bump the session version so every live JWT for this user is invalidated.
+   * Fires an audit entry and a webhook so operators can react.
+   */
+  async handleRefreshTokenReplay(user, entry) {
+    user.revokeAllRefreshTokens();
+    if (this.config.sessionService) {
+      await this.config.sessionService.bumpSessionVersion(user);
+    } else {
+      user.sessionVersion = (user.sessionVersion || 0) + 1;
+      await user.save();
+    }
+
+    await this.logAudit({
+      userId: user._id,
+      action: 'refresh_token_replay',
+      status: 'failure',
+      details: {
+        tokenPrefix: entry?.token ? entry.token.slice(0, 8) : undefined,
+        reason: 'rotated_refresh_token_replayed'
+      }
+    });
+
+    if (this.config.webhookService) {
+      try {
+        await this.config.webhookService.emit('user.refresh_token_replay', {
+          userId: user._id
+        });
+      } catch (_err) {
+        // webhook failures never block security responses
+      }
+    }
   }
 
   /* ---------------------------------------------

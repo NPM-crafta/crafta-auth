@@ -11,7 +11,12 @@ const SALT_ROUNDS = Number(process.env.SALT_ROUNDS) || 12;
 const refreshTokenSchema = new mongoose.Schema({
   token: { type: String, required: true },
   expires: { type: Date, required: true },
-  createdAt: { type: Date, default: Date.now }
+  createdAt: { type: Date, default: Date.now },
+  // v2.7.0 — refresh-token replay detection: rotated tokens are marked
+  // revoked (instead of hard-deleted) so a re-played token can be detected
+  // and the whole family can be killed.
+  revoked: { type: Boolean, default: false },
+  revokedAt: { type: Date }
 }, { _id: false });
 
 const userSchema = new mongoose.Schema({
@@ -170,8 +175,18 @@ userSchema.methods.addRefreshToken = async function (tokenString, expiresAt) {
   return tokenString;
 };
 
-// Revoke a specific refresh token (by token string)
-userSchema.methods.revokeRefreshToken = async function (tokenString) {
+// Revoke a specific refresh token (by token string).
+// `markOnly` (v2.7.0): mark the entry revoked instead of removing it,
+// so a re-played token is still detectable.
+userSchema.methods.revokeRefreshToken = async function (tokenString, markOnly = false) {
+  if (markOnly) {
+    const entry = (this.refreshTokens || []).find(t => t.token === tokenString);
+    if (entry && !entry.revoked) {
+      entry.revoked = true;
+      entry.revokedAt = new Date();
+    }
+    return;
+  }
   this.refreshTokens = (this.refreshTokens || []).filter(t => t.token !== tokenString);
 };
 
@@ -392,6 +407,21 @@ userSchema.statics.findByRefreshToken = async function (tokenString) {
     'refreshTokens.token': tokenString,
     'refreshTokens.expires': { $gt: now }
   }).exec();
+};
+
+// v2.7.0 — find the user that holds this refresh token, reporting the
+// matched entry. A revoked entry means the token was already rotated
+// (or killed) and re-presenting it is a replay attempt.
+userSchema.statics.findRefreshTokenEntry = async function (tokenString) {
+  const now = Date.now();
+  const user = await this.findOne({
+    'refreshTokens.token': tokenString,
+    'refreshTokens.expires': { $gt: now }
+  }).exec();
+
+  if (!user) return { user: null, entry: null };
+  const entry = (user.refreshTokens || []).find(t => t.token === tokenString) || null;
+  return { user, entry };
 };
 
 module.exports = mongoose.model('User', userSchema);
