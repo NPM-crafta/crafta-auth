@@ -42,7 +42,12 @@ const auditLogSchema = new mongoose.Schema({
       'device_code_issued',
       'device_code_approved',
       // v2.7.0
-      'refresh_token_replay'
+      'refresh_token_replay',
+      // v2.8.0
+      'organization_created',
+      'member_invited',
+      'invite_accepted',
+      'member_removed'
     ]
   },
   ipAddress: { type: String, default: '' },

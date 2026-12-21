@@ -810,6 +810,85 @@ class AuthService {
   }
 
   /* ---------------------------------------------
+        MULTI-TENANT ORGANIZATIONS & TEAMS (v2.8.0)
+  --------------------------------------------- */
+  async createOrganization(userId, { name, slug } = {}) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+    if (user.isBanned) throw ApiError.forbidden('Account is banned');
+
+    const result = await this.config.organizationService.create(user._id, { name, slug });
+    await this.logAudit({
+      userId,
+      action: 'organization_created',
+      status: 'success',
+      details: { slug: result.organization.slug }
+    });
+    return result;
+  }
+
+  async listOrganizations(userId) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+    return this.config.organizationService.listForUser(user._id);
+  }
+
+  async getOrganizationMembership(orgId, userId) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+    return this.config.organizationService.getMembership(orgId, user._id);
+  }
+
+  async inviteOrganizationMember(orgId, actorId, { email, role } = {}) {
+    const user = await User.findById(actorId);
+    if (!user) throw ApiError.notFound('User not found');
+
+    const result = await this.config.organizationService.inviteMember(orgId, user._id, { email, role });
+    await this.logAudit({
+      userId: user._id,
+      action: 'member_invited',
+      status: 'success',
+      details: { orgId, email: result.invite.email, role: result.invite.role }
+    });
+    return result;
+  }
+
+  async acceptOrganizationInvite(token, userId) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+    if (user.isBanned) throw ApiError.forbidden('Account is banned');
+
+    const result = await this.config.organizationService.acceptInvite(token, user);
+    await this.logAudit({
+      userId: user._id,
+      action: 'invite_accepted',
+      status: 'success',
+      details: { orgId: result.organization.id, role: result.membership.role }
+    });
+    return result;
+  }
+
+  async removeOrganizationMember(orgId, actorId, memberId) {
+    const user = await User.findById(actorId);
+    if (!user) throw ApiError.notFound('User not found');
+
+    const result = await this.config.organizationService.removeMember(orgId, user._id, memberId);
+    await this.logAudit({
+      userId: user._id,
+      action: 'member_removed',
+      status: 'success',
+      details: { orgId, memberId: result.userId }
+    });
+    return { removed: true, member: result };
+  }
+
+  async checkOrganizationPermission(orgId, userId, permission) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+    return this.config.organizationService.checkPermission(orgId, user._id, permission);
+  }
+
+  /* ---------------------------------------------
         OAUTH DEVICE GRANT (RFC 8628) — v2.6.0
   --------------------------------------------- */
 

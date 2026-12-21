@@ -19,6 +19,7 @@ const OTPService = require('./services/otp.service');
 const PasskeyService = require('./services/passkey.service');
 const ApiKeyService = require('./services/api-key.service');
 const DeviceAuthService = require('./services/device-auth.service');
+const OrganizationService = require('./services/organization.service');
 const MFAService = require('./utils/mfa');
 const PasswordPolicy = require('./utils/password-policy');
 const createAuthMiddleware = require('./middlewares/auth.middleware');
@@ -79,7 +80,8 @@ const defaultConfig = {
     passkeys: false,
     apiKeys: false,
     deviceAuth: false,
-    refreshSecurity: false
+    refreshSecurity: false,
+    organizations: false
   },
   env: {
     JWT_SECRET: process.env.JWT_SECRET || 'crafta-auth-dev-secret'
@@ -207,6 +209,9 @@ function auth(config = {}) {
   const deviceAuthService = finalConfig.features.deviceAuth
     ? new DeviceAuthService(finalConfig)
     : null;
+  const organizationService = finalConfig.features.organizations
+    ? new OrganizationService(finalConfig)
+    : null;
 
   // Pass shared services into AuthService config so it can log/audit correctly
   const authService = new AuthService({
@@ -218,7 +223,8 @@ function auth(config = {}) {
     otpService,
     passkeyService,
     apiKeyService,
-    deviceAuthService
+    deviceAuthService,
+    organizationService
   });
   const roleService = new RoleService();
   const passwordPolicy = new PasswordPolicy(finalConfig.passwordPolicy);
@@ -315,6 +321,7 @@ function auth(config = {}) {
     app.passkeyService = passkeyService;
     app.apiKeyService = apiKeyService;
     app.deviceAuthService = deviceAuthService;
+    app.organizationService = organizationService;
     app.passwordPolicy = passwordPolicy;
     app.authLogger = logger;
 
@@ -820,6 +827,135 @@ function auth(config = {}) {
           try {
             const pruned = await deviceAuthService.pruneExpired();
             res.json({ success: true, pruned });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+    }
+
+    // MULTI-TENANT ORGANIZATIONS & TEAMS (v2.8.0)
+    if (finalConfig.features.organizations === true) {
+      // Create a new organization (caller becomes owner)
+      app.post(
+        '/auth/organizations',
+        verifyToken,
+        limiterFor('register'),
+        async (req, res, next) => {
+          try {
+            const result = await organizationService.create(req.user._id, {
+              name: req.body.name,
+              slug: req.body.slug
+            });
+            await safeAudit({ userId: req.user._id, action: 'organization_created', status: 'success', details: { slug: result.organization.slug } });
+            res.json({ success: true, ...result });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // List the caller's organizations
+      app.get(
+        '/auth/organizations',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            const organizations = await organizationService.listForUser(req.user._id);
+            res.json({ success: true, organizations });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // Fetch an org + the caller's membership inside it
+      app.get(
+        '/auth/organizations/:orgId',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            const { organization, membership } = await organizationService.getMembership(req.params.orgId, req.user._id);
+            if (!organization) throw ApiError.notFound('Organization not found');
+            res.json({ success: true, organization, membership });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // Invite a teammate by email (raw token returned exactly once)
+      app.post(
+        '/auth/organizations/:orgId/invites',
+        verifyToken,
+        limiterFor('register'),
+        async (req, res, next) => {
+          try {
+            const result = await organizationService.inviteMember(req.params.orgId, req.user._id, {
+              email: req.body.email,
+              role: req.body.role
+            });
+            await safeAudit({ userId: req.user._id, action: 'member_invited', status: 'success', details: { orgId: req.params.orgId, email: result.invite.email } });
+            res.json({ success: true, ...result });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // Accept a pending invite (token + the user's email must match the invite)
+      app.post(
+        '/auth/organizations/invites/accept',
+        verifyToken,
+        limiterFor('register'),
+        async (req, res, next) => {
+          try {
+            const result = await organizationService.acceptInvite(req.body.token, req.user);
+            await safeAudit({ userId: req.user._id, action: 'invite_accepted', status: 'success', details: { orgId: result.organization.id, role: result.membership.role } });
+            res.json({ success: true, ...result });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // Remove a member (owners/admins only; the org owner can never be removed)
+      app.delete(
+        '/auth/organizations/:orgId/members/:memberId',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            const result = await organizationService.removeMember(req.params.orgId, req.user._id, req.params.memberId);
+            await safeAudit({ userId: req.user._id, action: 'member_removed', status: 'success', details: { orgId: req.params.orgId, memberId: req.params.memberId } });
+            res.json({ success: true, ...result });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // Switch active org context (verifies membership before returning context)
+      app.post(
+        '/auth/organizations/:orgId/switch',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            const result = await organizationService.switchOrganization(req.params.orgId, req.user._id);
+            res.json({ success: true, ...result });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // Check a permission in an org context
+      app.get(
+        '/auth/organizations/:orgId/permissions/:permission',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            const allowed = await organizationService.checkPermission(req.params.orgId, req.user._id, req.params.permission);
+            res.json({ success: true, allowed });
           } catch (err) {
             next(err);
           }

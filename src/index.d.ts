@@ -121,6 +121,13 @@ export interface AuthFeaturesConfig {
    * request fails with AUTH_REFRESH_REUSED. Default: false.
    */
   refreshSecurity?: boolean;
+  /**
+   * v2.8.0 — multi-tenant organizations & teams. Users create organizations,
+   * invite teammates by email (opaque token returned once), and check
+   * owner/admin/member roles plus fine-grained permissions.
+   * Default: false.
+   */
+  organizations?: boolean;
 }
 
 export interface OtpConfig {
@@ -213,6 +220,58 @@ export interface DeviceTokenResult {
   };
 }
 
+export type OrgRole = 'owner' | 'admin' | 'member';
+
+export interface OrganizationConfig {
+  /** Max organizations one user may own. Default: 5 */
+  maxPerUser?: number;
+  /** Invite lifetime in days. Default: 7 */
+  inviteTtlDays?: number;
+}
+
+export interface OrganizationInfo {
+  id: string;
+  name: string;
+  slug: string;
+  ownerId: string;
+  memberCount: number;
+  createdAt: Date;
+  updatedAt: Date;
+  /** The caller's role in this org (null when unknown) */
+  role: OrgRole | null;
+}
+
+export interface OrgMember {
+  userId: string;
+  role: OrgRole;
+  permissions: string[];
+  joinedAt: Date | null;
+}
+
+export interface OrgInvite {
+  email: string;
+  role: 'admin' | 'member';
+  status: 'pending' | 'accepted' | 'revoked';
+  invitedBy: string | null;
+  expiresAt: Date | null;
+}
+
+export interface CreateOrganizationResult {
+  organization: OrganizationInfo;
+}
+
+export interface InviteMemberResult {
+  invite: OrgInvite;
+  /** Opaque invite token — returned exactly once; assemble the email/link from inviteUrl */
+  token: string;
+  inviteUrl: string;
+}
+
+export interface AcceptInviteResult {
+  organization: OrganizationInfo;
+  membership: OrgMember;
+}
+
 export interface CraftaAuthRoutes {
   register?: string;
   login?: string;
@@ -273,6 +332,7 @@ export interface AuthConfig {
   passkeys?: PasskeyConfig;
   apiKeys?: ApiKeyConfig;
   deviceAuth?: DeviceAuthConfig;
+  organizations?: OrganizationConfig;
 }
 
 export interface AdminUser {
@@ -363,6 +423,13 @@ export interface AuthService {
   deviceAuthorize(opts?: { deviceId?: string; clientIp?: string }): Promise<DeviceAuthorizationResponse>;
   deviceApprove(userId: string, userCode: string, deviceId?: string): Promise<any>;
   deviceToken(deviceCode: string, deviceInfo?: any): Promise<DevicePollResult | DeviceTokenResult>;
+  createOrganization(userId: string, opts?: { name?: string; slug?: string }): Promise<CreateOrganizationResult>;
+  listOrganizations(userId: string): Promise<OrganizationInfo[]>;
+  getOrganizationMembership(orgId: string, userId: string): Promise<{ organization: OrganizationInfo | null; membership: OrgMember | null }>;
+  inviteOrganizationMember(orgId: string, actorId: string, opts?: { email?: string; role?: 'admin' | 'member' }): Promise<InviteMemberResult>;
+  acceptOrganizationInvite(token: string, userId: string): Promise<AcceptInviteResult>;
+  removeOrganizationMember(orgId: string, actorId: string, memberId: string): Promise<{ removed: boolean; member: OrgMember }>;
+  checkOrganizationPermission(orgId: string, userId: string, permission: string): Promise<boolean>;
 }
 
 export interface RoleService {
