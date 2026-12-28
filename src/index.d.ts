@@ -128,6 +128,13 @@ export interface AuthFeaturesConfig {
    * Default: false.
    */
   organizations?: boolean;
+  /**
+   * v2.9.0 — OAuth 2.0 authorization code grant + PKCE (RFC 6749 §4.1,
+   * RFC 7636). The app acts as an external OAuth provider: users register
+   * third-party clients, sign in to them, and the clients exchange a
+   * single-use code for the platform's JWTs. Default: false.
+   */
+  oauthAuthorization?: boolean;
 }
 
 export interface OtpConfig {
@@ -277,6 +284,56 @@ export interface DeleteOrganizationResult {
   organization: OrganizationInfo;
 }
 
+export interface OauthConfig {
+  /** Seconds until an issued authorization code expires. Default: 300 */
+  codeTtlSec?: number;
+  /** Max active (non-revoked) OAuth clients per user. Default: 5 */
+  maxPerUser?: number;
+  /** Fallback redirect_uri when a client registers none. Default: `${baseUrl}/auth/oauth/callback` */
+  defaultRedirect?: string;
+}
+
+export interface OauthClientInfo {
+  clientId: string;
+  clientName: string;
+  ownerUserId: string;
+  /** True when the client is PKCE-only (no client secret) */
+  isPublic: boolean;
+  /** Stable prefix of the (hash-only stored) secret — for identification */
+  secretPrefix: string | null;
+  redirectUris: string[];
+  scopes: string[];
+  createdAt: Date;
+  revokedAt: Date | null;
+}
+
+export interface CreateOauthClientResult {
+  client: OauthClientInfo;
+  /** Raw client secret — returned exactly once. Public (PKCE-only) clients: null */
+  rawClientSecret: string | null;
+}
+
+export interface OauthAuthorizationResult {
+  code: string;
+  redirectUri: string;
+  state?: string;
+  nonce?: string;
+  expiresIn: number;
+}
+
+export interface OauthTokenResult {
+  access_token: string;
+  refresh_token: string;
+  token_type: 'Bearer';
+  expiresIn: string;
+  user: {
+    id: string;
+    email: string;
+    role: string;
+  };
+  scopes: string[];
+}
+
 export interface CraftaAuthRoutes {
   register?: string;
   login?: string;
@@ -338,6 +395,7 @@ export interface AuthConfig {
   apiKeys?: ApiKeyConfig;
   deviceAuth?: DeviceAuthConfig;
   organizations?: OrganizationConfig;
+  oauth?: OauthConfig;
 }
 
 export interface AdminUser {
@@ -436,6 +494,18 @@ export interface AuthService {
   removeOrganizationMember(orgId: string, actorId: string, memberId: string): Promise<{ removed: boolean; member: OrgMember }>;
   checkOrganizationPermission(orgId: string, userId: string, permission: string): Promise<boolean>;
   deleteOrganization(orgId: string, actorId: string): Promise<DeleteOrganizationResult>;
+  /** v2.9.0 — register a new OAuth client owned by the user (raw secret returned once) */
+  oauthRegisterClient(userId: string, opts?: { clientName?: string; redirectUris?: string[]; scopes?: string[]; publicKey?: boolean }): Promise<CreateOauthClientResult>;
+  /** v2.9.0 — list the user's registered OAuth clients */
+  oauthListClients(userId: string): Promise<OauthClientInfo[]>;
+  /** v2.9.0 — revoke one of the user's clients (and its pending codes) */
+  oauthRevokeClient(userId: string, clientId: string, reason?: string): Promise<OauthClientInfo | null>;
+  /** v2.9.0 — issue a single-use authorization code for a client (PKCE supported) */
+  oauthAuthorize(userId: string, opts?: { clientId?: string; redirectUri?: string; scopes?: string[]; state?: string; nonce?: string; codeVerifier?: string; codeChallengeMethod?: 'S256' | 'plain' }): Promise<OauthAuthorizationResult>;
+  /** v2.9.0 — exchange an authorization code for the platform's JWTs */
+  oauthToken(opts: { code?: string; clientId?: string; clientSecret?: string; redirectUri?: string; codeVerifier?: string }): Promise<OauthTokenResult>;
+  /** v2.9.0 — prune expired / used OAuth code records; returns the count deleted */
+  oauthPrune(): Promise<number>;
 }
 
 export interface RoleService {
