@@ -315,5 +315,14 @@ await app.roleService.createRole({
 | `AUTH_SMTP_DISABLED` | Email delivery service disabled | 503 |
 | `AUTH_INTERNAL` | Unexpected internal error | 500 |
 
+## Security Credits & Contributors
+This project benefits from responsible disclosure by independent security researchers:
+
+| Researcher | Disclosure | Resolution |
+| :--- | :--- | :--- |
+| **F1Security Team HLML** (@HLMLSAMDO) | MongoDB query-operator injection in token fields (CWE-943) — unauthenticated account takeover via operator objects in token lookups | Fixed in **v2.9.1**: string-only token guards at the validator *and* service level, trimmed refresh-token response, OAuth `client_id` enforcement + HTTPS-only redirect URIs. Credited in the GitHub Security Advisory and CVE record |
+
+We follow responsible disclosure: vulnerability reports are handled privately, patched before public release, and disclosed with full credit to the reporter.
+
 ## License
 MIT © Dax Crafta
