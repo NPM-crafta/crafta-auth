@@ -1172,7 +1172,18 @@ function auth(config = {}) {
         try {
           const result = await authService.refreshToken(req.body.refreshToken);
           logger.logSuccess('Token refreshed');
-          res.json({ success: true, ...result });
+          // v2.9.1: return only the tokens + a minimal user view — the full
+          // document (password hash, all refresh tokens) was leaking before
+          res.json({
+            success: true,
+            accessToken: result.accessToken,
+            refreshToken: result.refreshToken,
+            user: {
+              id: result.user._id,
+              email: result.user.email,
+              role: result.user.role
+            }
+          });
         } catch (err) {
           logger.logError(`Refresh token failed: ${err.message}`);
           next(err);

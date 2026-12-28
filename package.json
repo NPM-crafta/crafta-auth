@@ -1,6 +1,6 @@
 {
   "name": "@dax-crafta/auth",
-  "version": "2.9.0",
+  "version": "2.9.1",
   "description": "A powerful, flexible, and secure authentication plugin for the Crafta framework. Supports JWT, social login, 2FA, RBAC, audit logging, API keys, passkeys, device grants, organizations, and OAuth 2.0 authorization-code + PKCE, plus enterprise-grade security features.",
   "main": "src/index.js",
   "types": "src/index.d.ts",
@@ -54,12 +54,12 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/daxp472/crafta.git"
+    "url": "git+https://github.com/NPM-crafta/crafta-auth.git"
   },
   "bugs": {
-    "url": "https://github.com/daxp472/crafta/issues"
+    "url": "https://github.com/NPM-crafta/crafta-auth/issues"
   },
-  "homepage": "https://github.com/daxp472/crafta#readme",
+  "homepage": "https://github.com/NPM-crafta/crafta-auth#readme",
   "license": "MIT",
   "author": "Dax Patel",
   "devDependencies": {

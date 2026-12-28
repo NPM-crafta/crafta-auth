@@ -46,7 +46,7 @@ class AuthService {
         VERIFY EMAIL
   --------------------------------------------- */
   async verifyEmail(token) {
-    if (!token) {
+    if (!token || typeof token !== 'string') {
       throw ApiError.badRequest('Verification token is required');
     }
 
@@ -152,6 +152,13 @@ class AuthService {
         rejects the request with AUTH_REFRESH_REUSED.
   --------------------------------------------- */
   async refreshToken(refreshToken) {
+    // v2.9.1: a non-string token is rejected before it reaches the Mongoose
+    // query layer — an object value would be interpreted as a query operator
+    // (CWE-943). Services are callable directly, so this guard lives here,
+    // not only in the route validators.
+    if (typeof refreshToken !== 'string' || !refreshToken) {
+      throw ApiError.invalidToken('refreshToken must be a string');
+    }
     const refreshSecurity = this.config?.features?.refreshSecurity === true;
 
     let user;
@@ -245,6 +252,10 @@ class AuthService {
         RESET PASSWORD
   --------------------------------------------- */
   async resetPassword(token, newPassword) {
+    // v2.9.1: reject non-string tokens before they reach the Mongoose query
+    if (typeof token !== 'string' || !token) {
+      throw ApiError.badRequest('Invalid or expired reset token');
+    }
     const user = await User.findOne({
       passwordResetToken: token,
       passwordResetExpires: { $gt: Date.now() }

@@ -33,6 +33,7 @@ Production-ready authentication library for Crafta apps, featuring plug-and-play
 24. **Refresh-Token Replay Detection (v2.7.0)**: With `features.refreshSecurity`, rotated refresh tokens are marked (not deleted), so if a used token is presented again the whole token family is revoked, all live JWTs are invalidated via session-version bump, an audit event and webhook fire, and the request is rejected with `AUTH_REFRESH_REUSED`.
 25. **Organizations & Multi-Tenancy (v2.8.0)**: With `features.organizations`, users create organizations, invite teammates by email (opaque invite token returned once), and manage owner/admin/member roles with fine-grained permission checks (incl. owner-only org dissolution in v2.8.1). Zero new dependencies.
 26. **OAuth 2.0 Authorization Code + PKCE (v2.9.0)**: With `features.oauthAuthorization`, your app becomes an external OAuth provider (RFC 6749 §4.1 + RFC 7636): users register third-party clients (confidential or PKCE-only public), sign in to them, and the clients exchange short-lived single-use codes for the platform's JWTs. Secrets are shown once and stored hashed; redirect URIs are exact-match allowlisted. Zero new dependencies.
+27. **Query-Operator Injection Hardening (v2.9.1)**: Token inputs (`verificationToken`, `refreshToken`, password-reset and magic-link tokens) are now rejected unless they are plain strings, at both the route-validator and service level, closing a MongoDB query-operator injection path (CWE-943). The refresh-token endpoint returns only the new tokens plus a minimal user view (id, email, role) instead of the full user document. The OAuth token endpoint now requires `client_id` (RFC 6749 §4.1.3) and authenticates the client before a code can be claimed; registered redirect URIs must be `https://` (or `http://` on localhost/127.0.0.1).
 
 ## Install
 ```bash
@@ -313,6 +314,15 @@ await app.roleService.createRole({
 | `AUTH_RATE_LIMITED` | Too many requests | 429 |
 | `AUTH_SMTP_DISABLED` | Email delivery service disabled | 503 |
 | `AUTH_INTERNAL` | Unexpected internal error | 500 |
+
+## Security Credits & Contributors
+This project benefits from responsible disclosure by independent security researchers:
+
+| Researcher | Disclosure | Resolution |
+| :--- | :--- | :--- |
+| **F1Security Team HLML** (@HLMLSAMDO) | MongoDB query-operator injection in token fields (CWE-943) — unauthenticated account takeover via operator objects in token lookups | Fixed in **v2.9.1**: string-only token guards at the validator *and* service level, trimmed refresh-token response, OAuth `client_id` enforcement + HTTPS-only redirect URIs. Credited in the GitHub Security Advisory and CVE record |
+
+We follow responsible disclosure: vulnerability reports are handled privately, patched before public release, and disclosed with full credit to the reporter.
 
 ## License
 MIT © Dax Crafta
