@@ -20,6 +20,7 @@ const PasskeyService = require('./services/passkey.service');
 const ApiKeyService = require('./services/api-key.service');
 const DeviceAuthService = require('./services/device-auth.service');
 const OrganizationService = require('./services/organization.service');
+const OauthService = require('./services/oauth.service');
 const MFAService = require('./utils/mfa');
 const PasswordPolicy = require('./utils/password-policy');
 const createAuthMiddleware = require('./middlewares/auth.middleware');
@@ -81,7 +82,8 @@ const defaultConfig = {
     apiKeys: false,
     deviceAuth: false,
     refreshSecurity: false,
-    organizations: false
+    organizations: false,
+    oauthAuthorization: false
   },
   env: {
     JWT_SECRET: process.env.JWT_SECRET || 'crafta-auth-dev-secret'
@@ -212,6 +214,9 @@ function auth(config = {}) {
   const organizationService = finalConfig.features.organizations
     ? new OrganizationService(finalConfig)
     : null;
+  const oauthService = finalConfig.features.oauthAuthorization
+    ? new OauthService(finalConfig)
+    : null;
 
   // Pass shared services into AuthService config so it can log/audit correctly
   const authService = new AuthService({
@@ -224,7 +229,8 @@ function auth(config = {}) {
     passkeyService,
     apiKeyService,
     deviceAuthService,
-    organizationService
+    organizationService,
+    oauthService
   });
   const roleService = new RoleService();
   const passwordPolicy = new PasswordPolicy(finalConfig.passwordPolicy);
@@ -322,6 +328,7 @@ function auth(config = {}) {
     app.apiKeyService = apiKeyService;
     app.deviceAuthService = deviceAuthService;
     app.organizationService = organizationService;
+    app.oauthService = oauthService;
     app.passwordPolicy = passwordPolicy;
     app.authLogger = logger;
 
@@ -948,6 +955,21 @@ function auth(config = {}) {
         }
       );
 
+      // Dissolve the organization (owner only; removes members + invites + doc)
+      app.delete(
+        '/auth/organizations/:orgId',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            const result = await organizationService.deleteOrganization(req.params.orgId, req.user._id);
+            await safeAudit({ userId: req.user._id, action: 'organization_deleted', status: 'success', details: { orgId: req.params.orgId, slug: result.organization.slug } });
+            res.json({ success: true, ...result });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
       // Check a permission in an org context
       app.get(
         '/auth/organizations/:orgId/permissions/:permission',
@@ -956,6 +978,146 @@ function auth(config = {}) {
           try {
             const allowed = await organizationService.checkPermission(req.params.orgId, req.user._id, req.params.permission);
             res.json({ success: true, allowed });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+    }
+
+    // OAUTH 2.0 AUTHORIZATION CODE + PKCE (v2.9.0)
+    // The app acts as an external OAuth provider: users register third-party
+    // clients, sign in to them, and the clients exchange a single-use code
+    // for this platform's JWTs (RFC 6749 §4.1, RFC 7636).
+    if (finalConfig.features.oauthAuthorization === true) {
+      // Register a new OAuth client (raw client secret returned exactly once)
+      app.post(
+        '/auth/oauth/clients',
+        verifyToken,
+        limiterFor('register'),
+        async (req, res, next) => {
+          try {
+            const result = await authService.oauthRegisterClient(req.user._id, {
+              clientName: req.body.clientName,
+              redirectUris: req.body.redirectUris,
+              scopes: req.body.scopes,
+              publicKey: req.body.publicKey === true
+            });
+            res.json({ success: true, ...result });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // List the caller's registered clients
+      app.get(
+        '/auth/oauth/clients',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            const clients = await authService.oauthListClients(req.user._id);
+            res.json({ success: true, clients });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // Revoke one of the caller's clients (and its pending codes)
+      app.delete(
+        '/auth/oauth/clients/:clientId',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            const client = await authService.oauthRevokeClient(req.user._id, req.params.clientId);
+            if (!client) throw ApiError.notFound('OAuth client not found');
+            res.json({ success: true, client });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // User consent: issue a short-lived, single-use authorization code
+      app.post(
+        '/auth/oauth/authorize',
+        verifyToken,
+        limiterFor('login'),
+        async (req, res, next) => {
+          try {
+            const result = await authService.oauthAuthorize(req.user._id, {
+              clientId: req.body.clientId,
+              redirectUri: req.body.redirectUri,
+              scopes: req.body.scopes,
+              state: req.body.state,
+              nonce: req.body.nonce,
+              codeVerifier: req.body.codeVerifier,
+              codeChallengeMethod: req.body.codeChallengeMethod
+            });
+            const sep = result.redirectUri.includes('?') ? '&' : '?';
+            const redirect = `${result.redirectUri}${sep}code=${result.code}` +
+              (result.state ? `&state=${encodeURIComponent(result.state)}` : '');
+            res.json({
+              success: true,
+              redirect: {
+                // The app's user-agent follows this URL to complete the flow
+                uri: redirect,
+                code: result.code,
+                state: result.state || undefined,
+                nonce: result.nonce || undefined
+              },
+              expiresIn: result.expiresIn
+            });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      // Token endpoint: exchange the code for JWTs (PKCE-verified, single-use)
+      app.post(
+        '/auth/oauth/token',
+        limiterFor('refresh'),
+        async (req, res, next) => {
+          try {
+            const result = await authService.oauthToken({
+              code: req.body.code,
+              clientId: req.body.clientId,
+              clientSecret: req.body.clientSecret,
+              redirectUri: req.body.redirectUri,
+              codeVerifier: req.body.codeVerifier
+            });
+            await safeWebhook('user.oauth_code_exchanged', { userId: result.user.id });
+            res.json({
+              success: true,
+              access_token: result.accessToken,
+              refresh_token: result.refreshToken,
+              token_type: result.tokenType,
+              expires_in: result.expiresIn,
+              scope: (result.scopes || []).join(' '),
+              user: result.user
+            });
+          } catch (err) {
+            // RFC 6749 §5.2: token errors are 400 with a machine-readable code
+            const status = err.code && String(err.code).startsWith('AUTH_OAUTH') ? 400 : (err.status || 500);
+            return res.status(status).json({
+              error: err.details && err.details.error ? err.details.error : 'invalid_grant',
+              message: err.message
+            });
+          }
+        }
+      );
+
+      // Prune expired/used code records (admin-protected maintenance endpoint)
+      app.post(
+        '/auth/oauth/prune',
+        verifyToken,
+        checkRole(['admin']),
+        async (req, res, next) => {
+          try {
+            const pruned = await authService.oauthPrune();
+            res.json({ success: true, pruned });
           } catch (err) {
             next(err);
           }

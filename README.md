@@ -31,7 +31,8 @@ Production-ready authentication library for Crafta apps, featuring plug-and-play
 22. **API Key Management**: Per-user, scoped API keys (`X-Api-Key`). Keys are hashed at rest (SHA-256), shown once at creation, and can be listed, revoked, and mass-revoked on account ban.
 23. **OAuth Device Authorization (RFC 8628)**: Headless login for CLIs, TVs, and kiosks — type a short user code on any device, poll with the device code, get tokens when approved.
 24. **Refresh-Token Replay Detection (v2.7.0)**: With `features.refreshSecurity`, rotated refresh tokens are marked (not deleted), so if a used token is presented again the whole token family is revoked, all live JWTs are invalidated via session-version bump, an audit event and webhook fire, and the request is rejected with `AUTH_REFRESH_REUSED`.
-25. **Organizations & Multi-Tenancy (v2.8.0)**: With `features.organizations`, users create organizations, invite teammates by email (opaque invite token returned once), and manage owner/admin/member roles with fine-grained permission checks. Zero new dependencies.
+25. **Organizations & Multi-Tenancy (v2.8.0)**: With `features.organizations`, users create organizations, invite teammates by email (opaque invite token returned once), and manage owner/admin/member roles with fine-grained permission checks (incl. owner-only org dissolution in v2.8.1). Zero new dependencies.
+26. **OAuth 2.0 Authorization Code + PKCE (v2.9.0)**: With `features.oauthAuthorization`, your app becomes an external OAuth provider (RFC 6749 §4.1 + RFC 7636): users register third-party clients (confidential or PKCE-only public), sign in to them, and the clients exchange short-lived single-use codes for the platform's JWTs. Secrets are shown once and stored hashed; redirect URIs are exact-match allowlisted. Zero new dependencies.
 
 ## Install
 ```bash
@@ -96,7 +97,8 @@ auth({
     apiKeys: false,
     deviceAuth: false,
     refreshSecurity: false,
-    organizations: false
+    organizations: false,
+    oauthAuthorization: false
   },
   passkeys: {
     relyingPartyName: 'My App',
@@ -114,6 +116,11 @@ auth({
   organizations: {
     maxPerUser: 5,
     inviteTtlDays: 7
+  },
+  oauth: {
+    codeTtlSec: 300,
+    maxPerUser: 5,
+    defaultRedirect: 'http://localhost:3000/auth/oauth/callback'
   }
 })(app);
 ```
@@ -145,9 +152,51 @@ Routes (all require `verifyToken`):
 - `DELETE /auth/organizations/:orgId/members/:memberId` — remove a member
 - `POST /auth/organizations/:orgId/switch` — verify membership & return active context
 - `GET /auth/organizations/:orgId/permissions/:permission` — permission check
+- `DELETE /auth/organizations/:orgId` — dissolve the org (owner only; removes all members & invites)
 
 Config: `features.organizations: true`, `organizations: { maxPerUser (default 5), inviteTtlDays (default 7) }`
 Audit events: `organization_created`, `member_invited`, `invite_accepted`, `member_removed`.
+Zero new dependencies (built-in crypto only).
+
+## OAuth Provider Usage
+With `features.oauthAuthorization: true`, `app.oauthService` is available and your app acts as an external OAuth 2.0 provider (authorization code + PKCE).
+
+```javascript
+// 1. A logged-in user registers a third-party app (secret returned exactly once)
+const { client, rawClientSecret } = await app.oauthService.oauthRegisterClient(req.user._id, {
+  clientName: 'My SPA',
+  redirectUris: ['https://myapp.com/oauth/callback'],
+  scopes: ['profile', 'email'],
+  publicKey: true // PKCE-only — no secret needed for SPAs/native apps
+});
+
+// 2. The user signs in to the app -> single-use code
+const { code, redirectUri, state } = await app.oauthService.oauthAuthorize(req.user._id, {
+  clientId: client.clientId,
+  redirectUri: 'https://myapp.com/oauth/callback',
+  codeVerifier,        // RFC 7636: 43–128 unreserved chars
+  codeChallengeMethod: 'S256'
+});
+
+// 3. The app exchanges the code for the platform's JWTs
+const tokens = await app.oauthService.oauthToken({
+  code,
+  clientId: client.clientId,
+  codeVerifier
+  // clientSecret for confidential clients
+});
+```
+
+Routes (client & user endpoints use `verifyToken`; the token endpoint is client-authenticated):
+- `POST /auth/oauth/clients` — register a client (`rawClientSecret` returned once)
+- `GET /auth/oauth/clients` — list the caller's clients
+- `DELETE /auth/oauth/clients/:clientId` — revoke a client (and its pending codes)
+- `POST /auth/oauth/authorize` — issue a short-lived, single-use authorization code
+- `POST /auth/oauth/token` — exchange the code for JWTs (PKCE-verified, RFC 6749 §5.2 errors)
+- `POST /auth/oauth/prune` — delete expired/used code records (admin only)
+
+Config: `features.oauthAuthorization: true`, `oauth: { codeTtlSec (default 300), maxPerUser (default 5), defaultRedirect }`
+Audit events: `oauth_client_registered`, `oauth_client_revoked`, `oauth_code_issued`, `oauth_code_exchanged`.
 Zero new dependencies (built-in crypto only).
 
 ## Email Setup

@@ -888,6 +888,20 @@ class AuthService {
     return this.config.organizationService.checkPermission(orgId, user._id, permission);
   }
 
+  async deleteOrganization(orgId, actorId) {
+    const user = await User.findById(actorId);
+    if (!user) throw ApiError.notFound('User not found');
+
+    const result = await this.config.organizationService.deleteOrganization(orgId, user._id);
+    await this.logAudit({
+      userId: user._id,
+      action: 'organization_deleted',
+      status: 'success',
+      details: { orgId, slug: result.organization.slug, memberCount: result.organization.memberCount }
+    });
+    return result;
+  }
+
   /* ---------------------------------------------
         OAUTH DEVICE GRANT (RFC 8628) — v2.6.0
   --------------------------------------------- */
@@ -960,6 +974,113 @@ class AuthService {
     });
 
     return { status: 'authorized', user, ...tokens };
+  }
+
+  /* ---------------------------------------------
+        OAUTH 2.0 AUTHORIZATION CODE + PKCE (RFC 7636) — v2.9.0
+  --------------------------------------------- */
+
+  /**
+   * Register a third-party app (OAuth client) owned by the user.
+   * Returns the raw client secret exactly once.
+   */
+  async oauthRegisterClient(userId, opts = {}) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+    if (user.isBanned) throw ApiError.forbidden('Account is banned');
+
+    const result = await this.config.oauthService.registerClient(userId, opts);
+    await this.logAudit({
+      userId,
+      action: 'oauth_client_registered',
+      status: 'success',
+      details: { clientId: result.client.clientId, name: result.client.clientName }
+    });
+    return result;
+  }
+
+  /** List the user's registered OAuth clients. */
+  async oauthListClients(userId) {
+    return this.config.oauthService.listClients(userId);
+  }
+
+  /** Revoke one of the user's clients (and its pending codes). */
+  async oauthRevokeClient(userId, clientId, reason = 'user') {
+    const result = await this.config.oauthService.revokeClient(userId, clientId, reason);
+    if (result) {
+      await this.logAudit({
+        userId,
+        action: 'oauth_client_revoked',
+        status: 'success',
+        details: { clientId }
+      });
+    }
+    return result;
+  }
+
+  /**
+   * User consent step: the logged-in user authorizes a client and receives a
+   * single-use authorization code to hand to the app's redirect.
+   */
+  async oauthAuthorize(userId, opts = {}) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+    if (user.isBanned) throw ApiError.forbidden('Account is banned');
+
+    const result = await this.config.oauthService.createAuthorizationCode(userId, {
+      ...opts,
+      clientIp: opts.clientIp
+    });
+    await this.logAudit({
+      userId,
+      action: 'oauth_code_issued',
+      status: 'success',
+      details: { clientId: opts.clientId, scopes: opts.scopes || null }
+    });
+    return result;
+  }
+
+  /**
+   * Token endpoint: exchange an authorization code for the platform's JWTs.
+   * Single-use — the claimed record drives session + token minting.
+   * @returns {Promise<{accessToken, refreshToken, user}>}
+   */
+  async oauthToken(opts = {}) {
+    const { record, client } = await this.config.oauthService.exchangeCode(opts);
+    const user = await User.findById(record.userId);
+    if (!user || user.isBanned) {
+      throw ApiError.unauthorized('Authorization code owner is not available');
+    }
+
+    await this.regenerateSessionIdOnLogin(user);
+    const session = await this.config.sessionService.createSession(user, { ip: record.clientIp || null });
+    if (session) await this.config.sessionService.touchSession(user, session.sessionId);
+
+    const tokens = await this.generateTokens(user);
+    await this.logAudit({
+      userId: user._id,
+      action: 'oauth_code_exchanged',
+      status: 'success',
+      details: {
+        clientId: record.clientId,
+        clientName: client ? client.clientName : null,
+        scopes: record.scopes || []
+      }
+    });
+
+    return {
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      tokenType: 'Bearer',
+      expiresIn: this.config.accessTokenExpiry || '1h',
+      user: { id: user._id, email: user.email, role: user.role },
+      scopes: record.scopes || []
+    };
+  }
+
+  /** Prune expired / used OAuth authorization codes. */
+  async oauthPrune() {
+    return this.config.oauthService.pruneExpired();
   }
 }
 

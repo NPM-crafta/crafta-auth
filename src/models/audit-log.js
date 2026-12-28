@@ -47,7 +47,13 @@ const auditLogSchema = new mongoose.Schema({
       'organization_created',
       'member_invited',
       'invite_accepted',
-      'member_removed'
+      'member_removed',
+      'organization_deleted',
+      // v2.9.0
+      'oauth_client_registered',
+      'oauth_client_revoked',
+      'oauth_code_issued',
+      'oauth_code_exchanged'
     ]
   },
   ipAddress: { type: String, default: '' },
