@@ -95,9 +95,16 @@ class OauthService {
     for (const uri of uris) {
       // Redirect targets must be real URLs on an allowed scheme — the
       // exact-match allowlist is enforced again at authorize time.
+      // https-only, except localhost/127.0.0.1 over http (development),
+      // so a short-lived code can never be intercepted in cleartext.
       const parsed = new URL(uri);
-      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-        throw ApiError.badRequest(`Invalid redirect URI '${uri}' (must be http/https)`);
+      const localDev =
+        parsed.protocol === 'http:' &&
+        (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+      if (parsed.protocol !== 'https:' && !localDev) {
+        throw ApiError.badRequest(
+          `Invalid redirect URI '${uri}' (must be https, or http for localhost/127.0.0.1)`
+        );
       }
     }
 
@@ -265,19 +272,20 @@ class OauthService {
    */
   async exchangeCode({ code, redirectUri = null, codeVerifier = null, clientId, clientSecret = null } = {}) {
     if (!code) throw oAuthError('code is required', 'AUTH_OAUTH_CODE_INVALID', 'invalid_grant');
-
-    let client = null;
-    let publicKey = null;
-    if (clientId) {
-      const id = await this.identifyClient(clientId, clientSecret);
-      client = id.client;
-      publicKey = id.publicKey;
+    // client_id is mandatory (RFC 6749 §4.1.3): the code can only be claimed
+    // by the client it was issued to, identified (and authenticated) first.
+    if (!clientId) {
+      throw oAuthError('client_id is required', 'AUTH_OAUTH_MISSING_CLIENT_ID', 'invalid_request');
     }
+
+    const identified = await this.identifyClient(clientId, clientSecret);
+    const client = identified.client;
+    const publicKey = identified.publicKey;
 
     const record = await this._claimCode(code);
 
     // The code is bound to its client — prevent cross-client replay
-    if (client && record.clientId !== client.clientId) {
+    if (record.clientId !== client.clientId) {
       throw oAuthError('Code was issued to a different client', 'AUTH_OAUTH_CODE_INVALID', 'invalid_grant');
     }
     // Public (PKCE-only) clients must have registered a challenge

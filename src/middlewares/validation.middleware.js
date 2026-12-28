@@ -22,7 +22,9 @@ const forgotPasswordValidator = [
 ];
 
 const resetPasswordValidator = [
-  body('token').exists().withMessage('Reset token required'),
+  // v2.9.1: token must be a string — an object value (e.g. {"$ne": null}) would
+  // otherwise reach Mongoose as a query operator (CWE-943)
+  body('token').exists().isString().withMessage('Reset token must be a string'),
   body('newPassword')
     .isLength({ min: 8 }).withMessage('Password must be at least 8 characters')
     .matches(/[A-Z]/).withMessage('Password must contain an uppercase letter')
@@ -36,7 +38,8 @@ const twoFAValidator = [
 ];
 
 const refreshTokenValidator = [
-  body('refreshToken').exists().withMessage('refreshToken required')
+  // v2.9.1: string-only — blocks MongoDB operator injection via object payloads
+  body('refreshToken').exists().isString().withMessage('refreshToken must be a string')
 ];
 
 const accountLinkValidator = [

@@ -44,6 +44,10 @@ class PasswordlessService {
   }
 
   async verifyMagicLink(token) {
+    // v2.9.1: reject non-string tokens before they reach the Mongoose query
+    if (typeof token !== 'string' || !token) {
+      throw ApiError.invalidToken('Invalid or expired magic link');
+    }
     const User = require('../models/user');
     const user = await User.findOne({
       magicLinkToken: token,
