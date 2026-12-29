@@ -126,8 +126,8 @@ const createAuthMiddleware = (config) => {
         req.app.sessionService.validateSession(decoded, user, req.ip);
       }
 
-      // keep minimal user data on req.user
-      req.user = { id: decoded.id, role: decoded.role, email: decoded.email };
+      // keep minimal user data on req.user (expose both id and _id)
+      req.user = { id: decoded.id, _id: decoded.id, role: decoded.role, email: decoded.email };
       next();
     } catch (err) {
       if (err.name === 'TokenExpiredError') {

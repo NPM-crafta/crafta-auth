@@ -119,7 +119,10 @@ class OrganizationService {
       throw ApiError.badRequest(`Invalid invite role '${role}'. Allowed: admin, member`);
     }
 
-    const normEmail = String(email || '').trim().toLowerCase();
+    if (typeof email !== 'string') {
+      throw ApiError.badRequest('A valid email address is required');
+    }
+    const normEmail = email.trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normEmail)) {
       throw ApiError.badRequest('A valid email address is required');
     }
@@ -156,12 +159,14 @@ class OrganizationService {
    * @returns {Promise<{organization: object, membership: object}>}
    */
   async acceptInvite(token, user) {
-    if (!token) throw ApiError.badRequest('Invitation token is required');
+    if (!token || typeof token !== 'string' || !token.trim()) {
+      throw ApiError.badRequest('Invitation token is required');
+    }
 
-    const doc = await Organization.findOne({ 'invites.token': String(token) }).exec();
+    const doc = await Organization.findOne({ 'invites.token': token }).exec();
     if (!doc) throw ApiError.notFound('Invitation not found');
 
-    const idx = doc.invites.findIndex((i) => i.token === String(token) && i.status === 'pending');
+    const idx = doc.invites.findIndex((i) => i.token === token && i.status === 'pending');
     if (idx === -1) throw ApiError.notFound('Invitation not found');
     const invite = doc.invites[idx];
 
@@ -169,26 +174,27 @@ class OrganizationService {
       throw ApiError.badRequest('Invitation has expired');
     }
 
+    const userId = user._id || user.id;
     const userEmail = String(user.email || '').trim().toLowerCase();
     if (invite.email.toLowerCase() !== userEmail) {
       throw ApiError.forbidden('This invitation was issued to a different email address');
     }
 
     const userEntry = (doc.members || []).find(
-      (m) => String(m.userId) === String(user._id)
+      (m) => String(m.userId) === String(userId)
     );
     if (userEntry) {
       // already in — just consume the invite
       doc.invites.splice(idx, 1);
       await doc.save();
       return {
-        organization: this._sanitize(doc, user._id),
+        organization: this._sanitize(doc, userId),
         membership: this._sanitizeMember(userEntry)
       };
     }
 
     const entry = {
-      userId: user._id,
+      userId,
       role: invite.role === 'admin' ? 'admin' : 'member',
       permissions: [],
       joinedAt: new Date()
@@ -198,7 +204,7 @@ class OrganizationService {
     await doc.save();
 
     return {
-      organization: this._sanitize(doc, user._id),
+      organization: this._sanitize(doc, userId),
       membership: this._sanitizeMember(entry)
     };
   }

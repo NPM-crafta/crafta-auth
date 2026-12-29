@@ -86,6 +86,11 @@ async function run() {
   if (totalFailed > 0) {
     process.exitCode = 1;
   }
+
+  if (mongoose.connection.readyState !== 0) {
+    mongoose.connection.removeAllListeners('disconnected');
+    await mongoose.disconnect();
+  }
 }
 
 run().catch((err) => {

@@ -97,7 +97,12 @@ class OauthService {
       // exact-match allowlist is enforced again at authorize time.
       // https-only, except localhost/127.0.0.1 over http (development),
       // so a short-lived code can never be intercepted in cleartext.
-      const parsed = new URL(uri);
+      let parsed;
+      try {
+        parsed = new URL(uri);
+      } catch (_err) {
+        throw ApiError.badRequest(`Invalid redirect URI '${uri}'`);
+      }
       const localDev =
         parsed.protocol === 'http:' &&
         (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
@@ -193,7 +198,14 @@ class OauthService {
     codeChallengeMethod = 'S256',
     clientIp = null
   } = {}) {
-    const { client } = await this.identifyClient(clientId);
+    if (!clientId || typeof clientId !== 'string') {
+      throw oAuthError('client_id is required', 'AUTH_OAUTH_MISSING_CLIENT_ID', 'invalid_request');
+    }
+    const clientDoc = await OAuthClient.findOne({ clientId }).exec();
+    if (!clientDoc || clientDoc.revokedAt) {
+      throw oAuthError('Unknown or revoked OAuth client', 'AUTH_OAUTH_UNKNOWN_CLIENT', 'invalid_client');
+    }
+    const client = this._sanitizeClient(clientDoc);
 
     // Open-redirect protection: exact match against the registered allowlist
     const uri = String(redirectUri || '');
@@ -253,16 +265,19 @@ class OauthService {
    * Atomically claim a code. Returns the record, or throws an RFC-shaped
    * error. The claim sets usedAt so two racing requests can never both win.
    */
-  async _claimCode(code) {
-    const res = await OAuthCode.updateOne(
-      { code: String(code), usedAt: null },
+  async _claimCode(code, clientId = null) {
+    const filter = clientId
+      ? { code: String(code), clientId: String(clientId), usedAt: null }
+      : { code: String(code), usedAt: null };
+    const doc = await OAuthCode.findOneAndUpdate(
+      filter,
       { $set: { usedAt: new Date() } },
       { new: true }
     );
-    if (!res.value) {
+    if (!doc) {
       throw oAuthError('Unknown or already-used authorization code', 'AUTH_OAUTH_CODE_INVALID', 'invalid_grant');
     }
-    return res.value;
+    return doc;
   }
 
   /**
@@ -271,10 +286,12 @@ class OauthService {
    * @returns {Promise<{record, client, publicKey}>}
    */
   async exchangeCode({ code, redirectUri = null, codeVerifier = null, clientId, clientSecret = null } = {}) {
-    if (!code) throw oAuthError('code is required', 'AUTH_OAUTH_CODE_INVALID', 'invalid_grant');
+    if (!code || typeof code !== 'string') {
+      throw oAuthError('code is required', 'AUTH_OAUTH_CODE_INVALID', 'invalid_grant');
+    }
     // client_id is mandatory (RFC 6749 §4.1.3): the code can only be claimed
     // by the client it was issued to, identified (and authenticated) first.
-    if (!clientId) {
+    if (!clientId || typeof clientId !== 'string') {
       throw oAuthError('client_id is required', 'AUTH_OAUTH_MISSING_CLIENT_ID', 'invalid_request');
     }
 
@@ -282,7 +299,7 @@ class OauthService {
     const client = identified.client;
     const publicKey = identified.publicKey;
 
-    const record = await this._claimCode(code);
+    const record = await this._claimCode(code, client.clientId);
 
     // The code is bound to its client — prevent cross-client replay
     if (record.clientId !== client.clientId) {

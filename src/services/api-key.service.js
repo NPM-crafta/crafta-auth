@@ -142,14 +142,18 @@ class ApiKeyService {
           throw ApiError.unauthorized('API key owner is not available');
         }
 
-        if (Array.isArray(scopes) && scopes.length) {
+        const requiredScopes = typeof scopes === 'string'
+          ? [scopes]
+          : (Array.isArray(scopes) ? scopes : []);
+
+        if (requiredScopes.length) {
           const have = new Set(auth.apiKey.scopes || []);
-          if (!scopes.every((s) => have.has(s))) {
-            throw ApiError.forbidden(`API key lacks required scope: ${scopes.join(', ')}`);
+          if (!requiredScopes.every((s) => have.has(s))) {
+            throw ApiError.forbidden(`API key lacks required scope: ${requiredScopes.join(', ')}`);
           }
         }
 
-        req.user = { id: user._id, email: user.email, role: user.role };
+        req.user = { id: user._id, _id: user._id, email: user.email, role: user.role };
         req.apiKey = auth.apiKey;
         next();
       } catch (err) {

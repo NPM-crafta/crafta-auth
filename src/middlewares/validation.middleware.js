@@ -3,8 +3,9 @@ const { body, param, validationResult } = require('express-validator');
 
 // validators
 const registerValidator = [
-  body('email').isEmail().withMessage('Valid email is required'),
+  body('email').isString().isEmail().withMessage('Valid email is required'),
   body('password')
+    .isString().withMessage('Password must be a string')
     .isLength({ min: 8 }).withMessage('Password must be at least 8 characters')
     .matches(/[A-Z]/).withMessage('Password must contain an uppercase letter')
     .matches(/\d/).withMessage('Password must contain a number')
@@ -13,12 +14,12 @@ const registerValidator = [
 ];
 
 const loginValidator = [
-  body('email').isEmail().withMessage('Valid email is required'),
-  body('password').exists().withMessage('Password is required')
+  body('email').isString().isEmail().withMessage('Valid email is required'),
+  body('password').exists().isString().notEmpty().withMessage('Password is required')
 ];
 
 const forgotPasswordValidator = [
-  body('email').isEmail().withMessage('Valid email is required')
+  body('email').isString().isEmail().withMessage('Valid email is required')
 ];
 
 const resetPasswordValidator = [
@@ -26,6 +27,7 @@ const resetPasswordValidator = [
   // otherwise reach Mongoose as a query operator (CWE-943)
   body('token').exists().isString().withMessage('Reset token must be a string'),
   body('newPassword')
+    .isString().withMessage('Password must be a string')
     .isLength({ min: 8 }).withMessage('Password must be at least 8 characters')
     .matches(/[A-Z]/).withMessage('Password must contain an uppercase letter')
     .matches(/\d/).withMessage('Password must contain a number')
@@ -33,8 +35,8 @@ const resetPasswordValidator = [
 ];
 
 const twoFAValidator = [
-  body('userId').exists().withMessage('userId required'),
-  body('code').isLength({ min: 4 }).withMessage('Invalid 2FA code')
+  body('userId').exists().isString().withMessage('userId required'),
+  body('code').isString().isLength({ min: 4 }).withMessage('Invalid 2FA code')
 ];
 
 const refreshTokenValidator = [
@@ -54,8 +56,14 @@ const accountUnlinkValidator = [
 const sessionsListValidator = []; // GET endpoint, no body validation needed
 
 const trustDeviceValidator = [
-  body('sessionId').exists().withMessage('sessionId required'),
-  body('ttlDays').optional().isInt({ min: 1, max: 365 }).withMessage('ttlDays must be 1-3600')
+  body().custom((_value, { req }) => {
+    const sid = req.params?.sessionId || req.body?.sessionId;
+    if (!sid || typeof sid !== 'string') {
+      throw new Error('sessionId required');
+    }
+    return true;
+  }),
+  body('ttlDays').optional().isInt({ min: 1, max: 365 }).withMessage('ttlDays must be 1-365')
 ];
 
 const sessionRevokeValidator = [
@@ -82,12 +90,12 @@ const profileUpdateValidator = [
 
 // ---- EMAIL OTP LOGIN ----
 const emailOtpRequestValidator = [
-  body('email').isEmail().withMessage('Valid email is required')
+  body('email').isString().isEmail().withMessage('Valid email is required')
 ];
 
 const emailOtpVerifyValidator = [
-  body('email').isEmail().withMessage('Valid email is required'),
-  body('code').isLength({ min: 4, max: 8 }).withMessage('Invalid code')
+  body('email').isString().isEmail().withMessage('Valid email is required'),
+  body('code').isString().isLength({ min: 4, max: 8 }).withMessage('Invalid code')
 ];
 
 // ---- ADMIN USER MANAGEMENT ----

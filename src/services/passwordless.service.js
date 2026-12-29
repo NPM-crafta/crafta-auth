@@ -23,8 +23,16 @@ class PasswordlessService {
   }
 
   async requestMagicLink(email, baseUrl) {
+    if (!email || typeof email !== 'string') {
+      throw ApiError.validation('Email must be a string');
+    }
+    const normalizedEmail = email.toLowerCase().trim();
+    if (!normalizedEmail) {
+      throw ApiError.validation('Email must be a string');
+    }
+
     const User = require('../models/user');
-    const user = await User.findOne({ email });
+    const user = await User.findOne({ email: normalizedEmail });
     // Don't reveal whether the email exists — just return success either way.
     if (!user) return { sent: false, reason: 'user_not_found' };
 
@@ -33,8 +41,10 @@ class PasswordlessService {
     user.magicLinkExpires = Date.now() + this.tokenTtlMs;
     await user.save();
 
-    const linkPath = this.config.routes?.magicLink || '/auth/magic-link/verify';
-    const url = `${baseUrl || ''}${linkPath}?token=${token}`;
+    const linkPath = this.config.routes?.magicLinkVerify || '/auth/magic-link/verify';
+    const base = baseUrl ? String(baseUrl).replace(/\/+$/, '') : '';
+    const pathPart = linkPath.startsWith('/') ? linkPath : `/${linkPath}`;
+    const url = `${base}${pathPart}?token=${token}`;
 
     if (this.emailService) {
       await this.emailService.sendMagicLink(user, url);
@@ -56,6 +66,9 @@ class PasswordlessService {
 
     if (!user) {
       throw ApiError.invalidToken('Invalid or expired magic link');
+    }
+    if (user.isBanned) {
+      throw ApiError.forbidden('Account is banned');
     }
 
     // Single-use: consume the token.

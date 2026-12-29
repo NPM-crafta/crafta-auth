@@ -96,8 +96,11 @@ class DeviceAuthService {
    * @returns the approval record (with the userId that approved it)
    */
   async approve(userCode, user, deviceId = null) {
-    const code = String(userCode).toUpperCase();
-    const rec = await DeviceAuth.findOne({ userCode: code }).exec();
+    if (!userCode || typeof userCode !== 'string') {
+      throw ApiError.validation('userCode is required');
+    }
+    const code = userCode.trim().toUpperCase();
+    const rec = await DeviceAuth.findOne({ userCode: code }).select('+deviceCode').exec();
     if (!rec) throw ApiError.notFound('Unknown user code');
     if (rec.verified) throw ApiError.badRequest('Device code already used');
     if (rec.expiresAt && Date.now() > rec.expiresAt) {
@@ -125,7 +128,10 @@ class DeviceAuthService {
    * Throws AUTH_DEVICE errors for expired/invalid codes.
    */
   async poll(deviceCode) {
-    const rec = await DeviceAuth.findOne({ deviceCode: String(deviceCode) }).exec();
+    if (!deviceCode || typeof deviceCode !== 'string') {
+      throw new ApiError('Unknown device code', 'AUTH_DEVICE_NOT_FOUND', 400, { error: 'invalid_grant' });
+    }
+    const rec = await DeviceAuth.findOne({ deviceCode }).select('+userId +deviceCode').exec();
     if (!rec) {
       throw new ApiError('Unknown device code', 'AUTH_DEVICE_NOT_FOUND', 400, { error: 'invalid_grant' });
     }
@@ -165,6 +171,18 @@ class DeviceAuthService {
       { deviceCode: String(deviceCode), verified: false },
       { $set: { verified: true, verifiedAt: new Date() } }
     );
+  }
+
+  /**
+   * Atomically claim an approved, unverified grant so concurrent pollers cannot
+   * both mint tokens for the same device_code.
+   */
+  async claimApproved(deviceCode) {
+    return DeviceAuth.findOneAndUpdate(
+      { deviceCode: String(deviceCode), approved: true, verified: false },
+      { $set: { verified: true, verifiedAt: new Date() } },
+      { new: true }
+    ).select('+userId +deviceCode').exec();
   }
 
   /**

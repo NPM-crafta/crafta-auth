@@ -25,8 +25,19 @@ class AuthService {
         REGISTER USER
   --------------------------------------------- */
   async register(userData) {
+    if (!userData || typeof userData.email !== 'string' || typeof userData.password !== 'string') {
+      throw ApiError.validation('Email and password must be strings');
+    }
+
+    const normalizedEmail = userData.email.toLowerCase().trim();
+    const existing = await User.findOne({ email: normalizedEmail });
+    if (existing) {
+      throw ApiError.conflict('email already exists', { field: 'email' });
+    }
+
     const user = new User({
-      ...userData,
+      email: normalizedEmail,
+      password: userData.password,
       customFields: this.extractCustomFields(userData)
     });
 
@@ -72,10 +83,19 @@ class AuthService {
         LOGIN USER (WITH ATOMIC LOCKOUT)
   --------------------------------------------- */
   async login(email, password, deviceInfo = {}) {
-    const user = await User.findOne({ email });
+    if (typeof email !== 'string' || typeof password !== 'string') {
+      throw ApiError.invalidCredentials();
+    }
+
+    const user = await User.findOne({ email: email.toLowerCase().trim() })
+      .select('+twoFactorSecret +lockUntil');
 
     if (!user) {
       throw ApiError.invalidCredentials();
+    }
+
+    if (user.isBanned) {
+      throw ApiError.forbidden('Account is banned');
     }
 
     // If locked, do NOT allow login
@@ -100,8 +120,10 @@ class AuthService {
     // If 2FA is enabled
     const twoFactorEnabled = this.config?.features?.twoFactor !== false;
     if (twoFactorEnabled && user.twoFactorEnabled) {
-      const code = authenticator.generate(user.twoFactorSecret);
-      await this.emailService.send2FACode(user, code);
+      if (this.emailService.smtpEnabled && user.twoFactorSecret) {
+        const code = authenticator.generate(user.twoFactorSecret);
+        await this.emailService.send2FACode(user, code);
+      }
       return { requires2FA: true, userId: user._id };
     }
 
@@ -113,6 +135,10 @@ class AuthService {
     // Regenerate session ID on login if configured
     await this.regenerateSessionIdOnLogin(user);
 
+    if (this.config.sessionService) {
+      await this.config.sessionService.createSession(user, deviceInfo);
+    }
+
     const tokens = await this.generateTokens(user);
     return { ...tokens, user };
   }
@@ -120,10 +146,15 @@ class AuthService {
   /* ---------------------------------------------
         VERIFY 2FA
   --------------------------------------------- */
-  async verify2FA(userId, code) {
+  async verify2FA(userId, code, deviceInfo = {}) {
+    if (typeof userId !== 'string' || typeof code !== 'string') {
+      throw ApiError.validation('userId and code must be strings');
+    }
+
     const user = await User.findById(userId).select('+twoFactorSecret');
 
     if (!user) throw ApiError.notFound('User not found');
+    if (user.isBanned) throw ApiError.forbidden('Account is banned');
     if (!user.twoFactorEnabled)
       throw ApiError.badRequest('2FA is not enabled for this user');
 
@@ -138,6 +169,9 @@ class AuthService {
       if (!backupOK) throw ApiError.twoFactorFailed();
     }
 
+    if (this.config.sessionService) {
+      await this.config.sessionService.createSession(user, deviceInfo);
+    }
 
     const tokens = await this.generateTokens(user);
     return { ...tokens, user };
@@ -176,6 +210,10 @@ class AuthService {
     } else {
       user = await User.findByRefreshToken(refreshToken);
       if (!user) throw ApiError.invalidToken();
+    }
+
+    if (user.isBanned) {
+      throw ApiError.forbidden('Account is banned');
     }
 
     // Refresh token rotation (best practice). When refreshSecurity is on,
@@ -231,7 +269,11 @@ class AuthService {
         FORGOT PASSWORD
   --------------------------------------------- */
   async forgotPassword(email) {
-    const user = await User.findOne({ email });
+    if (!email || typeof email !== 'string') {
+      return;
+    }
+
+    const user = await User.findOne({ email: email.toLowerCase().trim() });
 
     if (!user) {
       // DO NOT reveal user existence
@@ -253,7 +295,7 @@ class AuthService {
   --------------------------------------------- */
   async resetPassword(token, newPassword) {
     // v2.9.1: reject non-string tokens before they reach the Mongoose query
-    if (typeof token !== 'string' || !token) {
+    if (typeof token !== 'string' || !token || typeof newPassword !== 'string' || !newPassword) {
       throw ApiError.badRequest('Invalid or expired reset token');
     }
     const user = await User.findOne({
@@ -480,11 +522,18 @@ class AuthService {
         CUSTOM FIELD EXTRACTION
   --------------------------------------------- */
   extractCustomFields(data) {
-    const reserved = ['email', 'password', 'role'];
+    const reserved = new Set([
+      'email', 'password', 'role', 'isVerified', 'isBanned', 'bannedAt', 'bannedReason',
+      'verificationToken', 'magicLinkToken', 'magicLinkExpires',
+      'passwordResetToken', 'passwordResetExpires', 'loginAttempts', 'lockUntil',
+      'twoFactorSecret', 'twoFactorEnabled', 'emailOtpHash', 'emailOtpExpires', 'emailOtpAttempts',
+      'passkeyNonce', 'passkeyNonceExpires', 'passkeys', 'refreshTokens', 'sessionVersion',
+      'passwordHistory', 'backupCodes', 'sessions', 'linkedAccounts', 'trustedDevices', '_id'
+    ]);
     const fields = {};
 
-    for (const key of Object.keys(data)) {
-      if (!reserved.includes(key)) {
+    for (const key of Object.keys(data || {})) {
+      if (!reserved.has(key)) {
         fields[key] = data[key];
       }
     }
@@ -543,7 +592,14 @@ class AuthService {
         EMAIL OTP LOGIN (PASSWORDLESS)
   --------------------------------------------- */
   async requestEmailOtp(email, deviceInfo = {}) {
-    const user = await User.findOne({ email });
+    if (!email || typeof email !== 'string') {
+      throw ApiError.validation('Valid email is required');
+    }
+    if (!this.emailService.smtpEnabled) {
+      throw ApiError.smtpDisabled('Email delivery is not configured');
+    }
+
+    const user = await User.findOne({ email: email.toLowerCase().trim() });
     if (!user) {
       // Do NOT reveal account existence
       return { sent: true };
@@ -568,7 +624,12 @@ class AuthService {
   }
 
   async verifyEmailOtp(email, code, deviceInfo = {}) {
-    const user = await User.findOne({ email });
+    if (typeof email !== 'string' || typeof code !== 'string') {
+      throw ApiError.invalidCredentials('Invalid or expired code');
+    }
+
+    const user = await User.findOne({ email: email.toLowerCase().trim() })
+      .select('+emailOtpHash +emailOtpExpires +emailOtpAttempts');
     if (!user) throw ApiError.invalidCredentials('Invalid or expired code');
 
     if (user.isBanned) {
@@ -601,13 +662,14 @@ class AuthService {
   --------------------------------------------- */
   async listUsers({ page = 1, limit = 50, search = '', role } = {}) {
     const query = {};
-    if (search) {
+    if (typeof search === 'string' && search.trim()) {
+      const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       query.$or = [
-        { email: { $regex: search, $options: 'i' } },
-        { 'customFields.name': { $regex: search, $options: 'i' } }
+        { email: { $regex: escaped, $options: 'i' } },
+        { 'customFields.name': { $regex: escaped, $options: 'i' } }
       ];
     }
-    if (role) query.role = role;
+    if (typeof role === 'string' && role) query.role = role;
 
     const skip = (page - 1) * limit;
     const [users, total] = await Promise.all([
@@ -712,7 +774,7 @@ class AuthService {
   }
 
   async completePasskeyRegistration(userId, response, displayName) {
-    const user = await User.findById(userId);
+    const user = await User.findById(userId).select('+passkeyNonce +passkeyNonceExpires');
     if (!user) throw ApiError.notFound('User not found');
 
     const credential = await this.config.passkeyService.completeRegistration(user, response, displayName);
@@ -727,7 +789,10 @@ class AuthService {
   }
 
   async beginPasskeyLogin(email, deviceInfo = {}) {
-    const user = await User.findOne({ email });
+    if (!email || typeof email !== 'string') {
+      throw ApiError.validation('Valid email is required');
+    }
+    const user = await User.findOne({ email: email.toLowerCase().trim() });
     if (!user) throw ApiError.badRequest('No passkeys registered');
     if (user.isBanned) throw ApiError.forbidden('Account is banned');
     if (!(user.passkeys || []).length) {
@@ -739,7 +804,11 @@ class AuthService {
   }
 
   async verifyPasskeyLogin(email, response, deviceInfo = {}) {
-    const user = await User.findOne({ email });
+    if (!email || typeof email !== 'string') {
+      throw ApiError.validation('Valid email is required');
+    }
+    const user = await User.findOne({ email: email.toLowerCase().trim() })
+      .select('+passkeyNonce +passkeyNonceExpires');
     if (!user) throw ApiError.badRequest('No passkeys registered');
     if (user.isBanned) throw ApiError.forbidden('Account is banned');
 
@@ -795,7 +864,7 @@ class AuthService {
       details: { name: apiKey.name, prefix: apiKey.prefix, scopes: apiKey.scopes }
     });
 
-    return { ...apiKey, rawKey };
+    return { apiKey, ...apiKey, rawKey };
   }
 
   async listApiKeys(userId) {
@@ -964,10 +1033,14 @@ class AuthService {
       return { status: result.status, interval: result.interval };
     }
 
-    // authorized — mint tokens once, then mark verified (single-use)
-    const user = await User.findById(result.user);
+    // Atomically claim the approved grant so concurrent pollers cannot double-mint
+    const claimed = await this.config.deviceAuthService.claimApproved(deviceCode);
+    if (!claimed) {
+      throw new ApiError('Device code already used', 'AUTH_DEVICE_USED', 400, { error: 'invalid_grant' });
+    }
+
+    const user = await User.findById(claimed.userId || result.user);
     if (!user || user.isBanned) {
-      await this.config.deviceAuthService.markVerified(deviceCode);
       throw ApiError.unauthorized('Device code owner is not available');
     }
 
@@ -976,7 +1049,6 @@ class AuthService {
     if (session) await this.config.sessionService.touchSession(user, session.sessionId);
 
     const tokens = await this.generateTokens(user);
-    await this.config.deviceAuthService.markVerified(deviceCode);
     await this.logAudit({
       userId: user._id,
       action: 'login',

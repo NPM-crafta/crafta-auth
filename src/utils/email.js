@@ -173,6 +173,20 @@ class EmailService {
       text: "Your account is locked for 1 hour due to failed login attempts."
     });
   }
+
+  async sendMagicLink(user, url) {
+    const html = this.loadTemplate("magic-link", {
+      name: user.name || user.email,
+      url
+    }) || `Click to sign in: <a href="${url}">${url}</a>`;
+
+    return this.send({
+      to: user.email,
+      subject: "Your Magic Sign-In Link",
+      html,
+      text: `Sign in using this link: ${url}`
+    });
+  }
 }
 
 module.exports = EmailService;

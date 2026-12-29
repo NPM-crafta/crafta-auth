@@ -7,7 +7,6 @@
  */
 const https = require('https');
 const http = require('http');
-const URL = require('url');
 const crypto = require('crypto');
 
 class WebhookService {
@@ -56,7 +55,7 @@ class WebhookService {
     });
     const signature = this.sign(body);
 
-    const parsed = URL.parse(this.url);
+    const parsed = new URL(this.url);
     const transport = parsed.protocol === 'https:' ? https : http;
 
     return new Promise((resolve) => {
@@ -64,7 +63,7 @@ class WebhookService {
         {
           hostname: parsed.hostname,
           port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
-          path: parsed.path || '/',
+          path: `${parsed.pathname}${parsed.search}` || '/',
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
