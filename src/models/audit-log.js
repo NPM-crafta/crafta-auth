@@ -16,6 +16,7 @@ const auditLogSchema = new mongoose.Schema({
       'password_change',
       'profile_update',
       'role_change',
+      'role_changed',
       '2fa_enabled',
       '2fa_disabled',
       '2fa_verify',
@@ -30,6 +31,8 @@ const auditLogSchema = new mongoose.Schema({
       // v2.2+ flows
       'account_linked',
       'account_unlinked',
+      'device_trusted',
+      'session_revoked',
       'user_banned',
       'user_unbanned',
       'user_deleted',

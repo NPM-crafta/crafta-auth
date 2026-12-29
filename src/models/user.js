@@ -107,6 +107,29 @@ const userSchema = new mongoose.Schema({
   customFields: { type: mongoose.Schema.Types.Mixed }
 }, { timestamps: true });
 
+// Ensure sensitive fields never serialize if a user document is passed to JSON
+userSchema.set('toJSON', {
+  transform(_doc, ret) {
+    delete ret.password;
+    delete ret.passwordHistory;
+    delete ret.refreshTokens;
+    delete ret.twoFactorSecret;
+    delete ret.backupCodes;
+    delete ret.verificationToken;
+    delete ret.magicLinkToken;
+    delete ret.magicLinkExpires;
+    delete ret.passwordResetToken;
+    delete ret.passwordResetExpires;
+    delete ret.emailOtpHash;
+    delete ret.emailOtpExpires;
+    delete ret.emailOtpAttempts;
+    delete ret.passkeyNonce;
+    delete ret.passkeyNonceExpires;
+    delete ret.lockUntil;
+    return ret;
+  }
+});
+
 // Indexes
 userSchema.index({ email: 1 }, { unique: true });
 userSchema.index({ magicLinkToken: 1 });
@@ -254,9 +277,12 @@ userSchema.methods.linkSocialAccount = async function (provider, providerId, ema
 
 // Unlink a social account
 userSchema.methods.unlinkSocialAccount = async function (provider, providerId) {
-  this.linkedAccounts = (this.linkedAccounts || []).filter(
-    a => !(a.provider === provider && a.providerId === providerId)
-  );
+  this.linkedAccounts = (this.linkedAccounts || []).filter((a) => {
+    if (providerId !== undefined && providerId !== null) {
+      return !(a.provider === provider && a.providerId === providerId);
+    }
+    return a.provider !== provider;
+  });
   await this.save();
 };
 
@@ -316,14 +342,13 @@ userSchema.methods.verifyBackupCode = async function (rawCode, mfaService) {
     return false;
   }
 
-  // Mark the matched code as used and persist
-  this.backupCodes = this.backupCodes.map((c) => {
-    const codeObj = { ...c };
-    if (c.hash === match.hash) {
-      codeObj.used = true;
+  // Mark the matched code as used and persist (mutate subdocument in place)
+  for (const c of this.backupCodes) {
+    if (c.hash === match.hash && !c.used) {
+      c.used = true;
+      break;
     }
-    return codeObj;
-  });
+  }
   await this.save();
   return true;
 };
@@ -400,12 +425,9 @@ userSchema.methods.unban = async function () {
 
 // Static helper: find user by refresh token and prune expired ones while returning valid user
 userSchema.statics.findByRefreshToken = async function (tokenString) {
-  // first prune expired tokens across users (optional heavy op, but targeted query below helps)
-  // Then find user that still has this token and which is not expired
   const now = Date.now();
   return this.findOne({
-    'refreshTokens.token': tokenString,
-    'refreshTokens.expires': { $gt: now }
+    refreshTokens: { $elemMatch: { token: tokenString, expires: { $gt: now } } }
   }).exec();
 };
 
@@ -415,8 +437,7 @@ userSchema.statics.findByRefreshToken = async function (tokenString) {
 userSchema.statics.findRefreshTokenEntry = async function (tokenString) {
   const now = Date.now();
   const user = await this.findOne({
-    'refreshTokens.token': tokenString,
-    'refreshTokens.expires': { $gt: now }
+    refreshTokens: { $elemMatch: { token: tokenString, expires: { $gt: now } } }
   }).exec();
 
   if (!user) return { user: null, entry: null };

@@ -53,8 +53,9 @@ class MFAService {
   }
 
   verifyBackupCode(rawCode, storedCodes = []) {
+    if (typeof rawCode !== 'string' || !rawCode) return undefined;
     const rawHash = crypto.createHash('sha256').update(rawCode).digest('hex');
-    return storedCodes.find(c => c.hash === rawHash);
+    return storedCodes.find(c => !c.used && c.hash === rawHash);
   }
 }
 

@@ -240,18 +240,21 @@ function auth(config = {}) {
 
   const { rateLimiter, limiterFor, verifyToken, checkRole, checkOwnershipOrAdmin } = createAuthMiddleware(finalConfig);
 
-  if (finalConfig.social && finalConfig.social.google) {
-    passport.use(new GoogleStrategy(finalConfig.social.google,
-      async (accessToken, refreshToken, profile, done) => {
-        try {
-          const user = await authService.handleSocialLogin('google', profile);
-          done(null, user);
-        } catch (err) {
-          done(err);
-        }
-      }
-    ));
-  }
+  const sanitizeUser = (user) => {
+    if (!user) return null;
+    return {
+      id: user._id,
+      _id: user._id,
+      email: user.email,
+      role: user.role,
+      isVerified: user.isVerified,
+      twoFactorEnabled: user.twoFactorEnabled,
+      customFields: user.customFields,
+      linkedAccounts: user.linkedAccounts,
+      createdAt: user.createdAt,
+      updatedAt: user.updatedAt
+    };
+  };
 
   return function (app) {
     const safeAudit = async (entry) => {
@@ -462,7 +465,12 @@ function auth(config = {}) {
           await safeWebhook('user.login', { userId: result.user?._id });
 
           logger.logSuccess('Login successful');
-          res.json({ success: true, ...result });
+          res.json({
+            success: true,
+            ...(result.requires2FA
+              ? result
+              : { accessToken: result.accessToken, refreshToken: result.refreshToken, user: sanitizeUser(result.user) })
+          });
         } catch (err) {
           await safeAudit({
             action: 'login',
@@ -486,10 +494,16 @@ function auth(config = {}) {
         validators.handleValidation,
         async (req, res, next) => {
           try {
-            const result = await authService.verify2FA(req.body.userId, req.body.code);
+            const deviceInfo = { userAgent: req.headers['user-agent'], ip: req.ip };
+            const result = await authService.verify2FA(req.body.userId, req.body.code, deviceInfo);
             await safeAudit({ userId: result.user._id, action: '2fa_verify', status: 'success' });
             logger.logSuccess('2FA verified');
-            res.json({ success: true, ...result });
+            res.json({
+              success: true,
+              accessToken: result.accessToken,
+              refreshToken: result.refreshToken,
+              user: sanitizeUser(result.user)
+            });
           } catch (err) {
             logger.logError(`2FA failed: ${err.message}`);
             next(err);
@@ -505,8 +519,10 @@ function auth(config = {}) {
         limiterFor('login'),
         async (req, res, next) => {
           try {
-            const email = req.body.email;
-            if (!email) throw ApiError.validation('Email is required');
+            const email = (req.body || {}).email;
+            if (!email || typeof email !== 'string') {
+              throw ApiError.validation('Email must be a string');
+            }
             const baseUrl = finalConfig.baseUrl || `${req.protocol}://${req.get('host')}`;
             await passwordlessService.requestMagicLink(email, baseUrl);
             res.json({ success: true, message: 'Magic link sent if email exists' });
@@ -526,7 +542,7 @@ function auth(config = {}) {
             const tokens = await authService.generateTokens(user);
             await safeAudit({ userId: user._id, action: 'login', status: 'success', details: { method: 'magic_link' } });
             await safeWebhook('user.login', { userId: user._id, method: 'magic_link' });
-            res.json({ success: true, ...tokens, user });
+            res.json({ success: true, ...tokens, user: sanitizeUser(user) });
           } catch (err) {
             next(err);
           }
@@ -574,7 +590,13 @@ function auth(config = {}) {
             });
             await safeWebhook('user.login', { userId: result.user?._id, method: 'email_otp' });
             logger.logSuccess('Email OTP login successful');
-            res.json({ success: true, ...result });
+            res.json({
+              success: true,
+              accessToken: result.accessToken,
+              refreshToken: result.refreshToken,
+              method: result.method,
+              user: sanitizeUser(result.user)
+            });
           } catch (err) {
             logger.logError(`OTP verify failed: ${err.message}`);
             next(err);
@@ -591,7 +613,8 @@ function auth(config = {}) {
         verifyToken,
         async (req, res, next) => {
           try {
-            const result = await authService.beginPasskeyRegistration(req.user._id, req.body.name);
+            const body = req.body || {};
+            const result = await authService.beginPasskeyRegistration(req.user._id, body.name);
             res.json({ success: true, ...result });
           } catch (err) {
             logger.logError(`Passkey registration begin failed: ${err.message}`);
@@ -606,7 +629,8 @@ function auth(config = {}) {
         verifyToken,
         async (req, res, next) => {
           try {
-            const result = await authService.completePasskeyRegistration(req.user._id, req.body.response, req.body.name);
+            const body = req.body || {};
+            const result = await authService.completePasskeyRegistration(req.user._id, body.response, body.name);
             await safeWebhook('user.passkey_registered', { userId: req.user._id });
             logger.logSuccess('Passkey registered');
             res.json({ success: true, ...result });
@@ -640,8 +664,9 @@ function auth(config = {}) {
         limiterFor('login'),
         async (req, res, next) => {
           try {
+            const body = req.body || {};
             const deviceInfo = { userAgent: req.headers['user-agent'], ip: req.ip };
-            const result = await authService.verifyPasskeyLogin(req.body.email, req.body.response, deviceInfo);
+            const result = await authService.verifyPasskeyLogin(body.email, body.response, deviceInfo);
             await safeAudit({
               userId: result.user?._id,
               action: 'login',
@@ -652,7 +677,13 @@ function auth(config = {}) {
             });
             await safeWebhook('user.login', { userId: result.user?._id, method: 'passkey' });
             logger.logSuccess('Passkey login successful');
-            res.json({ success: true, ...result });
+            res.json({
+              success: true,
+              accessToken: result.accessToken,
+              refreshToken: result.refreshToken,
+              method: result.method,
+              user: sanitizeUser(result.user)
+            });
           } catch (err) {
             logger.logError(`Passkey login failed: ${err.message}`);
             next(err);
@@ -666,7 +697,10 @@ function auth(config = {}) {
         verifyToken,
         async (req, res, next) => {
           try {
-            res.json({ success: true, passkeys: (req.user.passkeys || []).map(p => ({ id: p.id, name: p.name, signCount: p.signCount, createdAt: p.createdAt })) });
+            const User = require('./models/user');
+            const user = await User.findById(req.user.id).select('passkeys');
+            if (!user) throw ApiError.notFound('User not found');
+            res.json({ success: true, passkeys: (user.passkeys || []).map(p => ({ id: p.id, name: p.name, signCount: p.signCount, createdAt: p.createdAt })) });
           } catch (err) {
             next(err);
           }
@@ -699,12 +733,13 @@ function auth(config = {}) {
         limiterFor('register'),
         async (req, res, next) => {
           try {
+            const body = req.body || {};
             const result = await authService.createApiKey(req.user._id, {
-              name: req.body.name,
-              scopes: req.body.scopes,
-              expiresAt: req.body.expiresAt
+              name: body.name,
+              scopes: body.scopes,
+              expiresAt: body.expiresAt
             });
-            await safeWebhook('user.api_key_created', { userId: req.user._id, name: result.name, prefix: result.prefix });
+            await safeWebhook('user.api_key_created', { userId: req.user._id, name: result.apiKey?.name, prefix: result.apiKey?.prefix });
             logger.logSuccess('API key created');
             res.json({ success: true, ...result });
           } catch (err) {
@@ -733,7 +768,8 @@ function auth(config = {}) {
         verifyToken,
         async (req, res, next) => {
           try {
-            const result = await authService.revokeApiKey(req.user._id, req.params.keyId, req.body.reason);
+            const body = req.body || {};
+            const result = await authService.revokeApiKey(req.user._id, req.params.keyId, body.reason);
             await safeWebhook('user.api_key_revoked', { userId: req.user._id, keyId: req.params.keyId });
             res.json({ success: true, ...result });
           } catch (err) {
@@ -755,8 +791,9 @@ function auth(config = {}) {
         limiterFor('login'),
         async (req, res, next) => {
           try {
+            const body = req.body || {};
             const grant = await authService.deviceAuthorize({
-              deviceId: req.body.deviceId,
+              deviceId: body.deviceId,
               clientIp: req.ip
             });
             res.json({ success: true, ...grant });
@@ -773,10 +810,11 @@ function auth(config = {}) {
         limiterFor('login'),
         async (req, res, next) => {
           try {
+            const body = req.body || {};
             const result = await authService.deviceApprove(
               req.user._id,
-              req.body.userCode,
-              req.body.deviceId
+              body.userCode,
+              body.deviceId
             );
             await safeWebhook('user.device_code_approved', { userId: req.user._id, userCode: result.userCode });
             logger.logSuccess('Device code approved');
@@ -793,9 +831,10 @@ function auth(config = {}) {
         limiterFor('refresh'),
         async (req, res, next) => {
           try {
-            const result = await authService.deviceToken(req.body.device_code, {
+            const body = req.body || {};
+            const result = await authService.deviceToken(body.device_code, {
               ip: req.ip,
-              deviceId: req.body.deviceId
+              deviceId: body.deviceId
             });
 
             if (result.status === 'pending' || result.status === 'slow_down') {
@@ -884,6 +923,7 @@ function auth(config = {}) {
           try {
             const { organization, membership } = await organizationService.getMembership(req.params.orgId, req.user._id);
             if (!organization) throw ApiError.notFound('Organization not found');
+            if (!membership) throw ApiError.forbidden('You are not a member of this organization');
             res.json({ success: true, organization, membership });
           } catch (err) {
             next(err);
@@ -1046,14 +1086,16 @@ function auth(config = {}) {
         limiterFor('login'),
         async (req, res, next) => {
           try {
+            const body = req.body || {};
             const result = await authService.oauthAuthorize(req.user._id, {
-              clientId: req.body.clientId,
-              redirectUri: req.body.redirectUri,
-              scopes: req.body.scopes,
-              state: req.body.state,
-              nonce: req.body.nonce,
-              codeVerifier: req.body.codeVerifier,
-              codeChallengeMethod: req.body.codeChallengeMethod
+              clientId: body.clientId,
+              redirectUri: body.redirectUri,
+              scopes: body.scopes,
+              state: body.state,
+              nonce: body.nonce,
+              codeVerifier: body.codeVerifier,
+              codeChallengeMethod: body.codeChallengeMethod,
+              clientIp: req.ip
             });
             const sep = result.redirectUri.includes('?') ? '&' : '?';
             const redirect = `${result.redirectUri}${sep}code=${result.code}` +
@@ -1150,9 +1192,9 @@ function auth(config = {}) {
       validators.handleValidation,
       async (req, res, next) => {
         try {
-          await authService.resetPassword(req.body.token, req.body.newPassword);
-          await safeAudit({ action: 'password_reset', status: 'success' });
-          await safeWebhook('user.password_changed', { token: req.body.token });
+          const user = await authService.resetPassword(req.body.token, req.body.newPassword);
+          await safeAudit({ userId: user._id, action: 'password_reset', status: 'success' });
+          await safeWebhook('user.password_changed', { userId: user._id });
           logger.logSuccess('Password reset completed');
           res.json({ success: true, message: 'Password reset successful' });
         } catch (err) {
@@ -1197,7 +1239,8 @@ function auth(config = {}) {
       verifyToken,
       async (req, res, next) => {
         try {
-          await authService.logout(req.user.id, req.body.sessionId, req.body.refreshToken);
+          const body = req.body || {};
+          await authService.logout(req.user.id, body.sessionId, body.refreshToken);
           await safeAudit({ userId: req.user.id, action: 'logout', status: 'success' });
           await safeWebhook('user.logout', { userId: req.user.id });
           res.json({ success: true, message: 'Logged out successfully' });
@@ -1218,6 +1261,7 @@ function auth(config = {}) {
           if (!user) throw ApiError.notFound('User not found');
           await sessionService.revokeAllSessions(user);
           await user.revokeAllRefreshTokens();
+          await user.save();
           await safeAudit({ userId: req.user.id, action: 'logout', status: 'success', details: { all: true } });
           res.json({ success: true, message: 'All sessions revoked' });
         } catch (err) {
@@ -1238,7 +1282,7 @@ function auth(config = {}) {
           const user = await authService.updateProfile(req.user.id, req.body);
           await safeAudit({ userId: user._id, action: 'profile_update', status: 'success' });
           logger.logSuccess('Profile updated');
-          res.json({ success: true, user });
+          res.json({ success: true, user: sanitizeUser(user) });
         } catch (err) {
           logger.logError(`Profile update failed: ${err.message}`);
           next(err);
@@ -1284,7 +1328,7 @@ function auth(config = {}) {
             });
             await safeWebhook('user.login', { userId: req.user._id, method: 'social', provider: 'google' });
             logger.logSuccess('Google OAuth success');
-            res.json({ success: true, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, user: req.user });
+            res.json({ success: true, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, user: sanitizeUser(req.user) });
           } catch (err) {
             logger.logError(`Google OAuth failed: ${err.message}`);
             next(err);
@@ -1320,7 +1364,7 @@ function auth(config = {}) {
             });
             await safeWebhook('user.login', { userId: req.user._id, method: 'social', provider: 'facebook' });
             logger.logSuccess('Facebook OAuth success');
-            res.json({ success: true, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, user: req.user });
+            res.json({ success: true, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, user: sanitizeUser(req.user) });
           } catch (err) {
             logger.logError(`Facebook OAuth failed: ${err.message}`);
             next(err);
@@ -1356,7 +1400,7 @@ function auth(config = {}) {
             });
             await safeWebhook('user.login', { userId: req.user._id, method: 'social', provider: 'github' });
             logger.logSuccess('GitHub OAuth success');
-            res.json({ success: true, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, user: req.user });
+            res.json({ success: true, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, user: sanitizeUser(req.user) });
           } catch (err) {
             logger.logError(`GitHub OAuth failed: ${err.message}`);
             next(err);
@@ -1377,7 +1421,7 @@ function auth(config = {}) {
         async (req, res, next) => {
           try {
             const { provider, providerId } = req.body;
-            const user = await authService.linkSocialAccount(req.user.id, provider, providerId);
+            const result = await authService.linkSocialAccount(req.user.id, provider, providerId);
             await safeAudit({
               userId: req.user.id,
               action: 'account_linked',
@@ -1385,7 +1429,7 @@ function auth(config = {}) {
               details: { provider }
             });
             logger.logSuccess(`Account linked: ${provider}`);
-            res.json({ success: true, user });
+            res.json({ success: true, user: sanitizeUser(result.user) });
           } catch (err) {
             logger.logError(`Account linking failed: ${err.message}`);
             next(err);
@@ -1395,13 +1439,14 @@ function auth(config = {}) {
 
       // Unlink social account
       app.delete(
-        ':provider/unlink',
+        '/:provider/unlink',
         verifyToken,
         validators.accountUnlinkValidator,
+        validators.handleValidation,
         async (req, res, next) => {
           try {
             const { provider } = req.params;
-            const user = await authService.unlinkSocialAccount(req.user.id, provider);
+            await authService.unlinkSocialAccount(req.user.id, provider);
             await safeAudit({
               userId: req.user.id,
               action: 'account_unlinked',
@@ -1447,29 +1492,33 @@ function auth(config = {}) {
 
       // Trust a device (skip 2FA for trusted device)
       app.post(
-        ':sessionId/trust',
+        '/:sessionId/trust',
         verifyToken,
         validators.trustDeviceValidator,
         validators.handleValidation,
         async (req, res, next) => {
           try {
+            const body = req.body || {};
+            const sessionId = req.params.sessionId || body.sessionId;
+            const ttlDays = body.ttlDays || 30;
+
             const User = require('./models/user');
             const user = await User.findById(req.user.id);
             if (!user) throw ApiError.notFound('User not found');
 
             // Find the session
-            const session = (user.sessions || []).find(s => s.sessionId === req.body.sessionId);
+            const session = (user.sessions || []).find(s => s.sessionId === sessionId);
             if (!session) throw ApiError.notFound('Session not found');
 
             // Extract device identifier from session or create new one
             const deviceId = crypto.randomBytes(16).toString('hex');
-            await user.trustDevice(deviceId, session.userAgent, session.ip, req.body.ttlDays || 30);
+            await user.trustDevice(deviceId, session.userAgent, session.ip, ttlDays);
 
             await safeAudit({
               userId: req.user.id,
               action: 'device_trusted',
               status: 'success',
-              details: { deviceId, ttlDays: req.body.ttlDays || 30 }
+              details: { deviceId, ttlDays }
             });
 
             res.json({
@@ -1486,16 +1535,20 @@ function auth(config = {}) {
 
       // Revoke a specific session
       app.delete(
-        'sessions/:id',
+        '/sessions/:id',
         verifyToken,
         async (req, res, next) => {
           try {
+            const body = req.body || {};
             const User = require('./models/user');
             const user = await User.findById(req.user.id);
             if (!user) throw ApiError.notFound('User not found');
 
             await sessionService.revokeSession(user, req.params.id);
-            await user.revokeRefreshToken(req.body.refreshToken);
+            if (typeof body.refreshToken === 'string' && body.refreshToken) {
+              await user.revokeRefreshToken(body.refreshToken);
+              await user.save();
+            }
 
             await safeAudit({
               userId: req.user.id,
@@ -1519,11 +1572,10 @@ function auth(config = {}) {
     if (finalConfig.features.passwordStrengthMeter === true) {
       app.get(
         '/password-strength',
-        validators.passwordStrengthValidator,
         async (req, res, next) => {
           try {
-            const password = req.query.password || req.body.password;
-            if (!password) {
+            const password = req.query?.password || (req.body || {}).password;
+            if (!password || typeof password !== 'string') {
               return res.status(400).json({
                 success: false,
                 error: 'Password parameter required'
@@ -1586,12 +1638,13 @@ function auth(config = {}) {
         validators.handleValidation,
         async (req, res, next) => {
           try {
-            const user = await authService.banUser(req.params.id, req.body.reason || '');
+            const reason = (req.body || {}).reason || '';
+            const user = await authService.banUser(req.params.id, reason);
             await safeAudit({
               userId: user._id,
               action: 'user_banned',
               status: 'success',
-              details: { byAdmin: req.user.id, reason: req.body.reason || '' }
+              details: { byAdmin: req.user.id, reason }
             });
             logger.logSuccess(`User banned: ${user.email}`);
             res.json({ success: true, message: 'User banned', user: { id: user._id, email: user.email } });

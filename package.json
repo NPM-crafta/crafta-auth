@@ -1,12 +1,14 @@
 {
   "name": "@dax-crafta/auth",
-  "version": "2.9.1",
+  "version": "2.9.2",
   "description": "A powerful, flexible, and secure authentication plugin for the Crafta framework. Supports JWT, social login, 2FA, RBAC, audit logging, API keys, passkeys, device grants, organizations, and OAuth 2.0 authorization-code + PKCE, plus enterprise-grade security features.",
   "main": "src/index.js",
   "types": "src/index.d.ts",
   "private": false,
   "scripts": {
-    "test": "node dev-tools/smoke-tests/run-smoke-tests.js"
+    "test": "node dev-tools/smoke-tests/run-smoke-tests.js",
+    "test:integration": "node test/run-tests.js",
+    "test:all": "npm test && npm run test:integration"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

@@ -33,7 +33,7 @@ Production-ready authentication library for Crafta apps, featuring plug-and-play
 24. **Refresh-Token Replay Detection (v2.7.0)**: With `features.refreshSecurity`, rotated refresh tokens are marked (not deleted), so if a used token is presented again the whole token family is revoked, all live JWTs are invalidated via session-version bump, an audit event and webhook fire, and the request is rejected with `AUTH_REFRESH_REUSED`.
 25. **Organizations & Multi-Tenancy (v2.8.0)**: With `features.organizations`, users create organizations, invite teammates by email (opaque invite token returned once), and manage owner/admin/member roles with fine-grained permission checks (incl. owner-only org dissolution in v2.8.1). Zero new dependencies.
 26. **OAuth 2.0 Authorization Code + PKCE (v2.9.0)**: With `features.oauthAuthorization`, your app becomes an external OAuth provider (RFC 6749 §4.1 + RFC 7636): users register third-party clients (confidential or PKCE-only public), sign in to them, and the clients exchange short-lived single-use codes for the platform's JWTs. Secrets are shown once and stored hashed; redirect URIs are exact-match allowlisted. Zero new dependencies.
-27. **Query-Operator Injection Hardening (v2.9.1)**: Token inputs (`verificationToken`, `refreshToken`, password-reset and magic-link tokens) are now rejected unless they are plain strings, at both the route-validator and service level, closing a MongoDB query-operator injection path (CWE-943). The refresh-token endpoint returns only the new tokens plus a minimal user view (id, email, role) instead of the full user document. The OAuth token endpoint now requires `client_id` (RFC 6749 §4.1.3) and authenticates the client before a code can be claimed; registered redirect URIs must be `https://` (or `http://` on localhost/127.0.0.1).
+27. **Query-Operator Injection Hardening & Full Audit (v2.9.1 / v2.9.2)**: Every token and email lookup (`verificationToken`, `refreshToken`, password-reset, magic-link request & verification, OTP, passkeys) rejects non-string values at both the route-validator and service level (CWE-943). User JSON responses strip sensitive fields (`password`, `refreshTokens`, `twoFactorSecret`, `backupCodes`, `passwordHistory`), `EmailService.sendMagicLink()` is wired with `/auth/magic-link/verify`, and end-to-end live integration tests verify every feature (Passkeys, Email OTP, API Keys, Device Grant, Refresh Replay Detection, Organizations, OAuth 2.0 + PKCE, Account Lockout, and Session Management).
 
 ## Install
 ```bash
@@ -315,12 +315,20 @@ await app.roleService.createRole({
 | `AUTH_SMTP_DISABLED` | Email delivery service disabled | 503 |
 | `AUTH_INTERNAL` | Unexpected internal error | 500 |
 
+## Support, Bug Reports & Security
+If you encounter any issues, errors, or unexpected behavior after installing `@dax-crafta/auth`, please reach out directly:
+
+- **Support & Issue Reports:** [npm.crafta@gmail.com](mailto:npm.crafta@gmail.com)
+- **GitHub Issues:** https://github.com/NPM-crafta/crafta-auth/issues
+- **Private Security Disclosure:** [npm.crafta@gmail.com](mailto:npm.crafta@gmail.com) or [GitHub Security Advisories](https://github.com/NPM-crafta/crafta-auth/security/advisories/new) (see [SECURITY.md](./SECURITY.md))
+- **Documentation Portal:** https://crafta.dev/docs/crafta-auth
+
 ## Security Credits & Contributors
 This project benefits from responsible disclosure by independent security researchers:
 
 | Researcher | Disclosure | Resolution |
 | :--- | :--- | :--- |
-| **F1Security Team HLML** (@HLMLSAMDO) | MongoDB query-operator injection in token fields (CWE-943) — unauthenticated account takeover via operator objects in token lookups | Fixed in **v2.9.1**: string-only token guards at the validator *and* service level, trimmed refresh-token response, OAuth `client_id` enforcement + HTTPS-only redirect URIs. Credited in the GitHub Security Advisory and CVE record |
+| **F1Security Team HLML** (`@HLMLSAMDO`) | MongoDB query-operator injection in token fields and `POST /auth/magic-link` email field (CWE-943), full user object disclosure on refresh/login, missing `EmailService.sendMagicLink()`, and OAuth `_claimCode()` / `req.user._id` issues | Fixed in **v2.9.1** & **v2.9.2**: string-only guards across validators and services, stripped sensitive fields from all JSON user responses, wired `sendMagicLink()`, fixed OAuth `findOneAndUpdate` code claim and `req.user._id` consistency. Credited in the GitHub Security Advisory and CVE record |
 
 We follow responsible disclosure: vulnerability reports are handled privately, patched before public release, and disclosed with full credit to the reporter.
 

@@ -26,14 +26,20 @@ class RoleService {
 
   async deleteRole(name) {
     const role = await Role.findOne({ name });
-    if (role.isSystem) {
-      throw new Error('Cannot delete system role');
+    if (!role) {
+      throw ApiError.notFound(`Role "${name}" not found`);
     }
-    await role.remove();
+    if (role.isSystem) {
+      throw ApiError.forbidden('Cannot delete system role');
+    }
+    await role.deleteOne();
   }
 
   async assignPermissions(roleName, permissions) {
     const role = await Role.findOne({ name: roleName });
+    if (!role) {
+      throw ApiError.notFound(`Role "${roleName}" not found`);
+    }
     role.permissions = permissions;
     await role.save();
     return role;

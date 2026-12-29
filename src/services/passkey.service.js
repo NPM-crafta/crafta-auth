@@ -123,7 +123,8 @@ function cborDecode(buf, pos) {
 function normalizeCoseKey(cose) {
   const kty = cose[1]; // 2 = EC2, 3 = RSA
   if (kty === 2) {
-    return { kty, crv: 1, x: b64u.enc(cose[3]), y: b64u.enc(cose[-2]) };
+    // COSE EC2 (RFC 8152): -1 = crv, -2 = x, -3 = y
+    return { kty, crv: cose[-1] || 1, x: b64u.enc(cose[-2]), y: b64u.enc(cose[-3]) };
   }
   return { kty, n: b64u.enc(cose[-1]), e: b64u.enc(cose[-2]) };
 }
@@ -140,15 +141,15 @@ async function importCoseKey(cose) {
     const key = await subtle.importKey(
       'jwk', jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']
     );
-    return { key, hash: 'SHA-256', algo: 'ECDSA' };
+    return { key, hash: 'SHA-256', algo: { name: 'ECDSA', hash: 'SHA-256' } };
   }
 
   jwk.n = cose.n;
   jwk.e = cose.e;
   const key = await subtle.importKey(
-    'jwk', jwk, { name: 'RSASSA-PKCS1-v1_5' }, false, ['verify']
+    'jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']
   );
-  return { key, hash: 'SHA-256', algo: 'RSASSA-PKCS1-v1_5' };
+  return { key, hash: 'SHA-256', algo: { name: 'RSASSA-PKCS1-v1_5' } };
 }
 
 /**
@@ -242,9 +243,19 @@ class PasskeyService {
       throw ApiError.badRequest('Passkey challenge expired');
     }
 
+    if (!response || typeof response !== 'object' || !response.clientDataJSON || !response.attestationObject) {
+      throw ApiError.badRequest('Malformed passkey registration response');
+    }
+
     const { clientDataJSON, attestationObject } = response;
-    const clientDataBytes = b64u.dec(clientDataJSON);
-    const clientData = JSON.parse(Buffer.from(clientDataBytes).toString('utf8'));
+    let clientDataBytes;
+    let clientData;
+    try {
+      clientDataBytes = b64u.dec(clientDataJSON);
+      clientData = JSON.parse(Buffer.from(clientDataBytes).toString('utf8'));
+    } catch (_err) {
+      throw ApiError.badRequest('Malformed clientDataJSON');
+    }
 
     // 1. origin + type must match
     const expectedOrigin = new URL(this.baseUrl).origin;
@@ -258,9 +269,14 @@ class PasskeyService {
     }
 
     // 3. parse attestation object
-    const attObjBytes = Buffer.from(b64u.dec(attestationObject));
-    const [attObj] = cborDecode(attObjBytes, 0);
-    const authData = parseAuthData(Buffer.from(attObj[1])); // key 1 = authData
+    let authData;
+    try {
+      const attObjBytes = Buffer.from(b64u.dec(attestationObject));
+      const [attObj] = cborDecode(attObjBytes, 0);
+      authData = parseAuthData(Buffer.from(attObj[1])); // key 1 = authData
+    } catch (_err) {
+      throw ApiError.badRequest('Malformed attestation data');
+    }
 
     if (!authData.cose || !authData.credentialId) {
       throw ApiError.badRequest('Malformed attestation data');
@@ -331,9 +347,19 @@ class PasskeyService {
       throw ApiError.badRequest('Passkey challenge expired');
     }
 
+    if (!response || typeof response !== 'object' || !response.clientDataJSON || !response.authenticatorData || !response.signature || !response.credentialID) {
+      throw ApiError.badRequest('Malformed passkey authentication response');
+    }
+
     const { clientDataJSON, authenticatorData, signature, credentialID } = response;
-    const clientDataBytes = b64u.dec(clientDataJSON);
-    const clientData = JSON.parse(Buffer.from(clientDataBytes).toString('utf8'));
+    let clientDataBytes;
+    let clientData;
+    try {
+      clientDataBytes = b64u.dec(clientDataJSON);
+      clientData = JSON.parse(Buffer.from(clientDataBytes).toString('utf8'));
+    } catch (_err) {
+      throw ApiError.badRequest('Malformed clientDataJSON');
+    }
 
     // 1. origin + type must match
     const expectedOrigin = new URL(this.baseUrl).origin;

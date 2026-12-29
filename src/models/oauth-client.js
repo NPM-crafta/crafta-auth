@@ -19,7 +19,7 @@ const oauthClientSchema = new mongoose.Schema({
   ownerUserId: { type: mongoose.Schema.Types.ObjectId, required: true, index: true },
   // SHA-256 hex digest of the raw secret — O(1) confidential-client auth.
   // Absent for public (PKCE-only) clients, e.g. SPAs and native apps.
-  clientSecretHash: { type: String, unique: true, select: false },
+  clientSecretHash: { type: String, unique: true, sparse: true, select: false },
   // Short human-readable prefix so owners can tell clients apart
   clientSecretPrefix: { type: String, default: '' },
   // Exact allowed redirect targets (open-redirect protection)
