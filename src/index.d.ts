@@ -6,6 +6,7 @@ export interface CraftaAuthRoutes {
   resetPassword?: string;
   refreshToken?: string;
   profile?: string;
+  changePassword?: string;
   twoFactor?: string;
   roles?: string;
   permissions?: string;
@@ -135,6 +136,12 @@ export interface AuthFeaturesConfig {
    * single-use code for the platform's JWTs. Default: false.
    */
   oauthAuthorization?: boolean;
+  /**
+   * v2.9.3 — self-service security activity log (/auth/activity), GDPR account
+   * data export (/auth/export), and password-confirmed self-deletion (DELETE /auth/account).
+   * Default: false.
+   */
+  selfService?: boolean;
 }
 
 export interface OtpConfig {
@@ -342,6 +349,7 @@ export interface CraftaAuthRoutes {
   resetPassword?: string;
   refreshToken?: string;
   profile?: string;
+  changePassword?: string;
   twoFactor?: string;
   roles?: string;
   permissions?: string;
@@ -506,6 +514,20 @@ export interface AuthService {
   oauthToken(opts: { code?: string; clientId?: string; clientSecret?: string; redirectUri?: string; codeVerifier?: string }): Promise<OauthTokenResult>;
   /** v2.9.0 — prune expired / used OAuth code records; returns the count deleted */
   oauthPrune(): Promise<number>;
+  /** v2.9.3 — change password for an authenticated user and rotate tokens */
+  changePassword(userId: string, currentPassword: string, newPassword: string): Promise<{ accessToken: string; refreshToken: string; user: any }>;
+  /** v2.9.3 — begin 2FA TOTP setup (returns secret and QR data URL) */
+  setup2FA(userId: string, mfaService?: MFAService, issuer?: string): Promise<{ secret: string; qrCode: string }>;
+  /** v2.9.3 — confirm 2FA enrollment and receive single-use backup codes */
+  enable2FA(userId: string, code: string, mfaService?: MFAService): Promise<{ twoFactorEnabled: boolean; backupCodes: string[] }>;
+  /** v2.9.3 — disable 2FA with password and live TOTP or backup code */
+  disable2FA(userId: string, password: string, code: string, mfaService?: MFAService): Promise<{ twoFactorEnabled: boolean }>;
+  /** v2.9.3 — regenerate single-use backup codes with password confirmation */
+  regenerateBackupCodes(userId: string, password: string, mfaService?: MFAService): Promise<string[]>;
+  /** v2.9.3 — export sanitized user account and activity data (GDPR portability) */
+  exportAccountData(userId: string, auditService?: AuditService): Promise<any>;
+  /** v2.9.3 — delete own account after password confirmation */
+  deleteOwnAccount(userId: string, password: string): Promise<{ deleted: boolean }>;
 }
 
 export interface RoleService {

@@ -34,6 +34,29 @@ const resetPasswordValidator = [
     .matches(/[^A-Za-z0-9]/).withMessage('Password must contain a special character')
 ];
 
+const changePasswordValidator = [
+  body('currentPassword').exists().isString().notEmpty().withMessage('Current password is required'),
+  body('newPassword')
+    .isString().withMessage('Password must be a string')
+    .isLength({ min: 8 }).withMessage('Password must be at least 8 characters')
+    .matches(/[A-Z]/).withMessage('Password must contain an uppercase letter')
+    .matches(/\d/).withMessage('Password must contain a number')
+    .matches(/[^A-Za-z0-9]/).withMessage('Password must contain a special character')
+];
+
+const twoFAEnableValidator = [
+  body('code').exists().isString().isLength({ min: 4 }).withMessage('Valid 2FA code is required')
+];
+
+const twoFADisableValidator = [
+  body('password').exists().isString().notEmpty().withMessage('Password is required'),
+  body('code').exists().isString().isLength({ min: 4 }).withMessage('Valid 2FA or backup code is required')
+];
+
+const passwordConfirmValidator = [
+  body('password').exists().isString().notEmpty().withMessage('Password is required')
+];
+
 const twoFAValidator = [
   body('userId').exists().isString().withMessage('userId required'),
   body('code').isString().isLength({ min: 4 }).withMessage('Invalid 2FA code')
@@ -145,5 +168,9 @@ module.exports = {
   adminBanValidator,
   adminRoleValidator,
   adminIdParamValidator,
+  changePasswordValidator,
+  twoFAEnableValidator,
+  twoFADisableValidator,
+  passwordConfirmValidator,
   handleValidation
 };
