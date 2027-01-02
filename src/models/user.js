@@ -80,6 +80,7 @@ const userSchema = new mongoose.Schema({
   loginAttempts: { type: Number, default: 0 },
   lockUntil: { type: Date, select: false },
   twoFactorSecret: { type: String, select: false },
+  twoFactorPendingSecret: { type: String, select: false },
   twoFactorEnabled: { type: Boolean, default: false },
   // Email OTP login (passwordless one-time codes)
   emailOtpHash: { type: String, select: false },
@@ -114,6 +115,7 @@ userSchema.set('toJSON', {
     delete ret.passwordHistory;
     delete ret.refreshTokens;
     delete ret.twoFactorSecret;
+    delete ret.twoFactorPendingSecret;
     delete ret.backupCodes;
     delete ret.verificationToken;
     delete ret.magicLinkToken;

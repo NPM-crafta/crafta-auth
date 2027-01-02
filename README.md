@@ -33,7 +33,8 @@ Production-ready authentication library for Crafta apps, featuring plug-and-play
 24. **Refresh-Token Replay Detection (v2.7.0)**: With `features.refreshSecurity`, rotated refresh tokens are marked (not deleted), so if a used token is presented again the whole token family is revoked, all live JWTs are invalidated via session-version bump, an audit event and webhook fire, and the request is rejected with `AUTH_REFRESH_REUSED`.
 25. **Organizations & Multi-Tenancy (v2.8.0)**: With `features.organizations`, users create organizations, invite teammates by email (opaque invite token returned once), and manage owner/admin/member roles with fine-grained permission checks (incl. owner-only org dissolution in v2.8.1). Zero new dependencies.
 26. **OAuth 2.0 Authorization Code + PKCE (v2.9.0)**: With `features.oauthAuthorization`, your app becomes an external OAuth provider (RFC 6749 §4.1 + RFC 7636): users register third-party clients (confidential or PKCE-only public), sign in to them, and the clients exchange short-lived single-use codes for the platform's JWTs. Secrets are shown once and stored hashed; redirect URIs are exact-match allowlisted. Zero new dependencies.
-27. **Query-Operator Injection Hardening & Full Audit (v2.9.1 / v2.9.2)**: Every token and email lookup (`verificationToken`, `refreshToken`, password-reset, magic-link request & verification, OTP, passkeys) rejects non-string values at both the route-validator and service level (CWE-943). User JSON responses strip sensitive fields (`password`, `refreshTokens`, `twoFactorSecret`, `backupCodes`, `passwordHistory`), `EmailService.sendMagicLink()` is wired with `/auth/magic-link/verify`, and end-to-end live integration tests verify every feature (Passkeys, Email OTP, API Keys, Device Grant, Refresh Replay Detection, Organizations, OAuth 2.0 + PKCE, Account Lockout, and Session Management).
+27. **Query-Operator Injection Hardening & Full Audit (v2.9.1 / v2.9.2)**: Every token and email lookup (`verificationToken`, `refreshToken`, password-reset, magic-link request & verification, OTP, passkeys) rejects non-string values at both the route-validator and service level (CWE-943). User JSON responses strip sensitive fields (`password`, `refreshTokens`, `twoFactorSecret`, `backupCodes`, `passwordHistory`), `EmailService.sendMagicLink()` is wired with `/auth/magic-link/verify`, and end-to-end live integration tests verify every feature.
+28. **Self-Service Security & Account Lifecycle (v2.9.3)**: Out-of-the-box `GET /profile`, authenticated `POST /change-password` (enforces password policy + history, rotates tokens, bumps `sessionVersion`), complete TOTP 2FA enrollment (`POST /2fa/setup`, `/2fa/enable`, `/2fa/disable`, `/2fa/backup-codes`), and opt-in `features.selfService` endpoints (`GET /auth/activity`, `GET /auth/export` for GDPR portability, and `DELETE /auth/account`).
 
 ## Install
 ```bash
@@ -99,7 +100,8 @@ auth({
     deviceAuth: false,
     refreshSecurity: false,
     organizations: false,
-    oauthAuthorization: false
+    oauthAuthorization: false,
+    selfService: false
   },
   passkeys: {
     relyingPartyName: 'My App',
@@ -199,6 +201,15 @@ Routes (client & user endpoints use `verifyToken`; the token endpoint is client-
 Config: `features.oauthAuthorization: true`, `oauth: { codeTtlSec (default 300), maxPerUser (default 5), defaultRedirect }`
 Audit events: `oauth_client_registered`, `oauth_client_revoked`, `oauth_code_issued`, `oauth_code_exchanged`.
 Zero new dependencies (built-in crypto only).
+
+## Self-Service Security & Account Lifecycle (v2.9.3)
+Enable `features.selfService: true` (plus built-in `GET /profile`, `POST /change-password`, and `/2fa/*` lifecycle routes):
+- `GET /profile` — fetch the authenticated user's sanitized profile
+- `POST /change-password` — verify `currentPassword`, enforce `passwordPolicy` + `passwordHistory`, revoke old sessions, return fresh tokens
+- `POST /2fa/setup` -> `POST /2fa/enable` -> `POST /2fa/backup-codes` -> `POST /2fa/disable` — complete TOTP QR setup, confirmation with single-use backup codes, regeneration, and removal
+- `GET /auth/activity` — paginated user security audit trail (`features.selfService`)
+- `GET /auth/export` — sanitized GDPR account & activity JSON export (`features.selfService`)
+- `DELETE /auth/account` — password-confirmed self-deletion with API key revocation (`features.selfService`)
 
 ## Email Setup
 Configure SMTP to enable email-based features (Verification, Forgot Password, Magic Links, Login Alerts):

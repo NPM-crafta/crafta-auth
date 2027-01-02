@@ -1165,6 +1165,271 @@ class AuthService {
   async oauthPrune() {
     return this.config.oauthService.pruneExpired();
   }
+
+  /* ---------------------------------------------
+        SELF-SERVICE SECURITY & ACCOUNT LIFECYCLE (v2.9.3)
+  --------------------------------------------- */
+
+  /**
+   * Authenticated password change: verifies currentPassword, blocks reuse
+   * of current or recent passwords, rotates tokens, and bumps sessionVersion
+   * so older JWTs on other devices are invalidated immediately.
+   */
+  async changePassword(userId, currentPassword, newPassword) {
+    if (typeof currentPassword !== 'string' || typeof newPassword !== 'string') {
+      throw ApiError.validation('currentPassword and newPassword must be strings');
+    }
+
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+    if (user.isBanned) throw ApiError.forbidden('Account is banned');
+
+    const matchesCurrent = await user.comparePassword(currentPassword);
+    if (!matchesCurrent) {
+      throw ApiError.invalidCredentials('Current password is incorrect');
+    }
+
+    if (await user.comparePassword(newPassword)) {
+      throw ApiError.passwordReuse('Cannot reuse previous passwords');
+    }
+
+    for (const old of (user.passwordHistory || [])) {
+      if (await bcrypt.compare(newPassword, old.hash)) {
+        throw ApiError.passwordReuse('Cannot reuse previous passwords');
+      }
+    }
+
+    const previousPasswordHash = user.password;
+    user.password = newPassword;
+    await user.recordPasswordHistory(previousPasswordHash);
+    user.revokeAllRefreshTokens();
+    user.sessionVersion = (user.sessionVersion || 0) + 1;
+    await user.save();
+
+    const tokens = await this.generateTokens(user);
+    await this.logAudit({
+      userId: user._id,
+      action: 'password_change',
+      status: 'success'
+    });
+
+    return { ...tokens, user };
+  }
+
+  /**
+   * Step 1 of 2FA enrollment: generate a pending TOTP secret + QR code data URL
+   * without altering active 2FA state until the user confirms with a live code.
+   */
+  async setup2FA(userId, mfaService, issuer = 'CraftaAuth') {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+    if (user.isBanned) throw ApiError.forbidden('Account is banned');
+
+    const svc = mfaService || this.config.mfaService;
+    const { secret, qrCode } = await svc.generateSecret(user.email, issuer);
+    user.twoFactorPendingSecret = secret;
+    await user.save();
+
+    return { secret, qrCode };
+  }
+
+  /**
+   * Step 2 of 2FA enrollment: verify a live TOTP code against the pending
+   * secret, activate 2FA, and return 10 single-use backup codes once.
+   */
+  async enable2FA(userId, code, mfaService) {
+    if (typeof code !== 'string' || !code) {
+      throw ApiError.validation('2FA code must be a string');
+    }
+
+    const user = await User.findById(userId).select('+twoFactorPendingSecret +twoFactorSecret');
+    if (!user) throw ApiError.notFound('User not found');
+    if (!user.twoFactorPendingSecret) {
+      throw ApiError.badRequest('No pending 2FA setup found. Call /2fa/setup first.');
+    }
+
+    const ok = authenticator.verify({
+      token: code,
+      secret: user.twoFactorPendingSecret
+    });
+    if (!ok) {
+      throw ApiError.twoFactorFailed('Invalid 2FA verification code');
+    }
+
+    const svc = mfaService || this.config.mfaService;
+    const codes = svc.generateBackupCodes();
+
+    user.twoFactorSecret = user.twoFactorPendingSecret;
+    user.twoFactorPendingSecret = undefined;
+    user.twoFactorEnabled = true;
+    await user.setBackupCodes(codes.map((c) => ({ hash: c.hash })));
+    await user.save();
+
+    await this.logAudit({
+      userId: user._id,
+      action: '2fa_enabled',
+      status: 'success'
+    });
+
+    return { twoFactorEnabled: true, backupCodes: codes.map((c) => c.raw) };
+  }
+
+  /**
+   * Disable 2FA after verifying both the account password and a valid TOTP
+   * or single-use backup code.
+   */
+  async disable2FA(userId, password, code, mfaService) {
+    if (typeof password !== 'string' || typeof code !== 'string') {
+      throw ApiError.validation('Password and 2FA code must be strings');
+    }
+
+    const user = await User.findById(userId).select('+twoFactorSecret +twoFactorPendingSecret');
+    if (!user) throw ApiError.notFound('User not found');
+    if (!user.twoFactorEnabled) {
+      throw ApiError.badRequest('2FA is not enabled for this user');
+    }
+
+    const pwOk = await user.comparePassword(password);
+    if (!pwOk) {
+      throw ApiError.invalidCredentials('Invalid password');
+    }
+
+    const totpOk = authenticator.verify({
+      token: code,
+      secret: user.twoFactorSecret
+    });
+    if (!totpOk) {
+      const backupOk = await user.verifyBackupCode(code, mfaService || this.config.mfaService);
+      if (!backupOk) {
+        throw ApiError.twoFactorFailed();
+      }
+    }
+
+    user.twoFactorEnabled = false;
+    user.twoFactorSecret = undefined;
+    user.twoFactorPendingSecret = undefined;
+    user.backupCodes = [];
+    await user.save();
+
+    await this.logAudit({
+      userId: user._id,
+      action: '2fa_disabled',
+      status: 'success'
+    });
+
+    return { twoFactorEnabled: false };
+  }
+
+  /**
+   * Regenerate 10 single-use backup codes after confirming account password.
+   */
+  async regenerateBackupCodes(userId, password, mfaService) {
+    if (typeof password !== 'string' || !password) {
+      throw ApiError.validation('Password must be a string');
+    }
+
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+    if (!user.twoFactorEnabled) {
+      throw ApiError.badRequest('2FA must be enabled before regenerating backup codes');
+    }
+
+    const pwOk = await user.comparePassword(password);
+    if (!pwOk) {
+      throw ApiError.invalidCredentials('Invalid password');
+    }
+
+    return this.generateBackupCodes(userId, mfaService || this.config.mfaService);
+  }
+
+  /**
+   * GDPR / data-portability export: returns the user's own account data and
+   * recent security activity without exposing password hashes or secrets.
+   */
+  async exportAccountData(userId, auditService) {
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+
+    const svc = auditService || this.config.auditService;
+    let activity = [];
+    if (svc) {
+      const logs = await svc.getUserActivity(user._id);
+      activity = (logs || []).slice(0, 100).map((entry) => ({
+        action: entry.action,
+        status: entry.status,
+        ipAddress: entry.ipAddress || '',
+        userAgent: entry.userAgent || '',
+        details: entry.details || {},
+        timestamp: entry.timestamp
+      }));
+    }
+
+    await this.logAudit({
+      userId: user._id,
+      action: 'account_exported',
+      status: 'success'
+    });
+
+    return {
+      exportedAt: new Date().toISOString(),
+      account: {
+        id: user._id,
+        email: user.email,
+        role: user.role,
+        isVerified: user.isVerified,
+        twoFactorEnabled: user.twoFactorEnabled,
+        customFields: user.customFields || {},
+        linkedAccounts: user.linkedAccounts || [],
+        sessions: user.sessions || [],
+        trustedDevices: (user.trustedDevices || []).map((d) => ({
+          deviceId: d.deviceId,
+          userAgent: d.userAgent,
+          ip: d.ip,
+          trustedAt: d.trustedAt,
+          expiresAt: d.expiresAt
+        })),
+        passkeys: (user.passkeys || []).map((p) => ({
+          id: p.id,
+          name: p.name,
+          signCount: p.signCount,
+          createdAt: p.createdAt
+        })),
+        createdAt: user.createdAt,
+        updatedAt: user.updatedAt
+      },
+      activity
+    };
+  }
+
+  /**
+   * Self-service account deletion after password confirmation.
+   */
+  async deleteOwnAccount(userId, password) {
+    if (typeof password !== 'string' || !password) {
+      throw ApiError.validation('Password must be a string');
+    }
+
+    const user = await User.findById(userId);
+    if (!user) throw ApiError.notFound('User not found');
+
+    const pwOk = await user.comparePassword(password);
+    if (!pwOk) {
+      throw ApiError.invalidCredentials('Invalid password');
+    }
+
+    if (this.config.apiKeyService) {
+      await this.config.apiKeyService.revokeAllForUser(user._id);
+    }
+
+    await user.deleteOne();
+    await this.logAudit({
+      userId: user._id,
+      action: 'account_deleted',
+      status: 'success'
+    });
+
+    return { deleted: true };
+  }
 }
 
 module.exports = AuthService;

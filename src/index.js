@@ -43,6 +43,7 @@ const defaultConfig = {
     resetPassword: '/reset-password',
     refreshToken: '/refresh-token',
     profile: '/profile',
+    changePassword: '/change-password',
     twoFactor: '/2fa',
     roles: '/roles',
     permissions: '/permissions',
@@ -83,7 +84,8 @@ const defaultConfig = {
     deviceAuth: false,
     refreshSecurity: false,
     organizations: false,
-    oauthAuthorization: false
+    oauthAuthorization: false,
+    selfService: false
   },
   env: {
     JWT_SECRET: process.env.JWT_SECRET || 'crafta-auth-dev-secret'
@@ -487,8 +489,10 @@ function auth(config = {}) {
 
     // 2FA
     if (finalConfig.features.twoFactor !== false) {
+      const twoFactorBase = finalConfig.routes.twoFactor || '/2fa';
+
       app.post(
-        finalConfig.routes.twoFactor,
+        twoFactorBase,
         limiterFor('2fa'),
         validators.twoFAValidator,
         validators.handleValidation,
@@ -506,6 +510,70 @@ function auth(config = {}) {
             });
           } catch (err) {
             logger.logError(`2FA failed: ${err.message}`);
+            next(err);
+          }
+        }
+      );
+
+      // v2.9.3 — complete self-service 2FA lifecycle routes
+      app.post(
+        `${twoFactorBase}/setup`,
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            const issuer = finalConfig.appName || finalConfig.passkeys?.relyingPartyName || 'CraftaAuth';
+            const result = await authService.setup2FA(req.user.id, mfaService, issuer);
+            res.json({ success: true, ...result });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      app.post(
+        `${twoFactorBase}/enable`,
+        verifyToken,
+        validators.twoFAEnableValidator,
+        validators.handleValidation,
+        async (req, res, next) => {
+          try {
+            const result = await authService.enable2FA(req.user.id, req.body.code, mfaService);
+            await safeWebhook('user.2fa_enabled', { userId: req.user.id });
+            logger.logSuccess('2FA enabled');
+            res.json({ success: true, ...result });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      app.post(
+        `${twoFactorBase}/disable`,
+        verifyToken,
+        validators.twoFADisableValidator,
+        validators.handleValidation,
+        async (req, res, next) => {
+          try {
+            const result = await authService.disable2FA(req.user.id, req.body.password, req.body.code, mfaService);
+            await safeWebhook('user.2fa_disabled', { userId: req.user.id });
+            logger.logSuccess('2FA disabled');
+            res.json({ success: true, ...result });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      app.post(
+        `${twoFactorBase}/backup-codes`,
+        verifyToken,
+        validators.passwordConfirmValidator,
+        validators.handleValidation,
+        async (req, res, next) => {
+          try {
+            const backupCodes = await authService.regenerateBackupCodes(req.user.id, req.body.password, mfaService);
+            res.json({ success: true, backupCodes });
+          } catch (err) {
             next(err);
           }
         }
@@ -1269,6 +1337,121 @@ function auth(config = {}) {
         }
       }
     );
+
+    // GET PROFILE
+    app.get(
+      finalConfig.routes.profile,
+      verifyToken,
+      async (req, res, next) => {
+        try {
+          const User = require('./models/user');
+          const user = await User.findById(req.user.id);
+          if (!user) throw ApiError.notFound('User not found');
+          res.json({ success: true, user: sanitizeUser(user) });
+        } catch (err) {
+          next(err);
+        }
+      }
+    );
+
+    // CHANGE PASSWORD (AUTHENTICATED)
+    app.post(
+      finalConfig.routes.changePassword || '/change-password',
+      verifyToken,
+      limiterFor('login'),
+      validators.changePasswordValidator,
+      validators.handleValidation,
+      async (req, res, next) => {
+        try {
+          const { isValid, errors } = passwordPolicy.validate(req.body.newPassword, {
+            email: req.user.email
+          });
+          if (!isValid) {
+            throw ApiError.passwordPolicy('Password policy violation', errors);
+          }
+
+          const result = await authService.changePassword(
+            req.user.id,
+            req.body.currentPassword,
+            req.body.newPassword
+          );
+          await safeWebhook('user.password_changed', { userId: result.user._id });
+          logger.logSuccess('Password changed');
+          res.json({
+            success: true,
+            message: 'Password changed successfully',
+            accessToken: result.accessToken,
+            refreshToken: result.refreshToken
+          });
+        } catch (err) {
+          logger.logError(`Change password failed: ${err.message}`);
+          next(err);
+        }
+      }
+    );
+
+    // SELF-SERVICE SECURITY ACTIVITY, DATA EXPORT & ACCOUNT DELETION (v2.9.3)
+    if (finalConfig.features.selfService === true) {
+      app.get(
+        '/auth/activity',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            if (!auditService) {
+              return res.json({ success: true, activity: [] });
+            }
+            const rawLimit = parseInt(req.query?.limit, 10);
+            const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 25;
+            const filters = {};
+            if (typeof req.query?.action === 'string' && req.query.action.trim()) {
+              filters.action = req.query.action.trim();
+            }
+            const logs = await auditService.getUserActivity(req.user.id, filters);
+            const activity = (logs || []).slice(0, limit).map((entry) => ({
+              action: entry.action,
+              status: entry.status,
+              ipAddress: entry.ipAddress || '',
+              userAgent: entry.userAgent || '',
+              details: entry.details || {},
+              timestamp: entry.timestamp
+            }));
+            res.json({ success: true, activity });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      app.get(
+        '/auth/export',
+        verifyToken,
+        async (req, res, next) => {
+          try {
+            const exportPayload = await authService.exportAccountData(req.user.id, auditService);
+            res.json({ success: true, ...exportPayload });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+
+      app.delete(
+        '/auth/account',
+        verifyToken,
+        validators.passwordConfirmValidator,
+        validators.handleValidation,
+        async (req, res, next) => {
+          try {
+            const result = await authService.deleteOwnAccount(req.user.id, req.body.password);
+            await safeWebhook('user.account_deleted', { userId: req.user.id });
+            logger.logSuccess('User self-deleted account');
+            res.json({ success: true, ...result });
+          } catch (err) {
+            next(err);
+          }
+        }
+      );
+    }
 
     // UPDATE PROFILE
     app.put(

@@ -56,7 +56,10 @@ const auditLogSchema = new mongoose.Schema({
       'oauth_client_registered',
       'oauth_client_revoked',
       'oauth_code_issued',
-      'oauth_code_exchanged'
+      'oauth_code_exchanged',
+      // v2.9.3
+      'account_exported',
+      'account_deleted'
     ]
   },
   ipAddress: { type: String, default: '' },
